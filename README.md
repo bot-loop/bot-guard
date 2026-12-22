@@ -43,7 +43,9 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 | `src/approval/` | 승인 문서 해석과 ed25519 검증 | 있음 |
 | `src/config.rs` | `guard.toml`의 `[approval]` 절(공개 키, 승인자 수, 유효 기간) | 있음 |
 | `testdata/approval/v2/vectors.json` | `bot-approval#12`와 공유하는 테스트 벡터(원본) | 있음 |
-| `src/executor/` | 허용 목록, 1회 실행 저장소, 핸들러(이슈, PR, promote, IP 차단) | 계획 |
+| `src/exec/` | 승인 1회 실행 저장소, 재시작 처리, 핸들러 trait | 있음 |
+| `migrations/` | 실행 저장소 SQLite 스키마 | 있음 |
+| `src/exec/handlers/` | 허용 목록, 핸들러(이슈, PR, promote, IP 차단) | 계획 |
 | `src/sandbox/` | 정책 형식과 OS별 백엔드 | 계획 |
 | `src/proxy/` | 읽기 전용 도구 프록시와 MCP 노출 | 계획 |
 | `guard.toml.example` | 동작 허용 목록 예시 | 계획 |
@@ -141,6 +143,28 @@ public_key = "<base64url 무패딩 32바이트>"
 - 키 여러 개 허용(교체 기간). 키를 지우면 폐기
 - 같은 `id` 두 번, 32바이트 아님, 약한 공개 키, 모르는 필드, 키 없음, `min_approvers` 0, `max_ttl_secs` 0은 설정 오류
 
+## 승인 1회 실행
+
+`exec::Executor`가 승인 하나를 SQLite에 선점한 뒤에만 바깥 시스템을 부른다. 계약은 `docs/design/tasks/bg-5.md`. 운영용 핸들러와 `bot-guard exec` 명령은 아직 없다.
+
+| 상태 | 뜻 | `bot.execution_status` |
+|---|---|---|
+| `started` | 승인을 선점함. 끝나지 않음 | 내보내지 않음 |
+| `succeeded` | 되읽기로 적용을 확인함 | `success` |
+| `failed` | 적용되지 않았거나 승인 내용과 다름을 확인함 | `failure` |
+| `unknown` | 적용 여부를 모름. 되읽기나 사람이 확정할 때까지 같은 대상의 실행을 막음 | `undecidable` |
+
+- 어느 상태에서도 같은 `nonce`나 `proposal_id`는 다시 실행하지 않음
+- `reconcile`은 실행기를 연 직후와 그 뒤 주기적으로 부름. 부르지 않으면 `unknown`이 남아 같은 대상이 계속 막힘
+
+저장소 운영 규칙:
+
+- DB 파일은 `create_store`로만 만든다. 파일이 없으면 열지 않고 거부한다
+- DB 파일을 잃으면 `create_store`로 새로 만든다. 새 저장소는 만든 시각(시계 오차 포함) 이전에 승인된 건을 `predates_store`로 거부한다
+- 백업에서 되살린 DB 파일로 실행하지 않는다. 그 뒤에 쓴 `nonce`를 잊은 상태라 코드로 잡지 못한다. 되살린 파일은 읽기용으로만 둔다
+- 실행기는 DB 파일 하나에 프로세스 하나다. 로컬 디스크에 두고 네트워크 파일 시스템에 두지 않는다
+- 서로 다른 DB 파일을 쓰는 실행기를 둘 이상 띄우면 1회 실행 보장이 깨진다
+
 ## 검증
 
 ```sh
@@ -157,4 +181,6 @@ cargo test --all-targets --locked
 - `bot-approval#12`(Go) 구현이 같은 벡터로 같은 봉투를 만드는지는 확인하지 못했다
 - Linux 결과는 CI에서 확인한다
 - 샌드박스 후보 srt 0.0.84의 탈출 시나리오를 macOS와 ubuntu-latest 러너에서 돌렸다(`docs/sandbox-decision.md`). bot-guard 자체 샌드박스 코드는 아직 없다
-- 실행기(`bot-guard exec`), nonce 1회 실행, 허용 목록은 아직 없다
+- 승인 1회 실행과 재시작 처리는 macOS에서 시험용 핸들러로 확인했다. 프로세스를 `abort`로 죽인 뒤 다시 여는 시험이며, 전원 차단 뒤 커밋이 남는지는 확인하지 못했다(SQLite의 `synchronous=EXTRA`, `fullfsync` 문서에 기댐)
+- 실제 GitHub·게이트웨이 되읽기와 대상별 `settle_secs`는 확인하지 못했다. 핸들러 이슈에서 정한다
+- 실행기 명령(`bot-guard exec`)과 허용 목록은 아직 없다
