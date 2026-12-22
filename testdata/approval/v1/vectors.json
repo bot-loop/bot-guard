@@ -1,0 +1,51 @@
+[
+  {
+    "envelope": "{\"v\":1,\"key_id\":\"bot-approval-test\",\"payload\":\"eyJwcm9wb3NhbF9pZCI6InByb3AtMDAwMSIsImFjdGlvbiI6ImNyZWF0ZV9pc3N1ZSIsInRhcmdldCI6ImJvdC1sb29wL2JvdC1ndWFyZCIsInJlYXNvbiI6InZlY3RvciIsImJvdW5kX3NoYSI6IiIsImFwcHJvdmVycyI6WyJhbGljZSJdLCJhcHByb3ZlZF9hdCI6MTgwMDAwMDAwMCwiZXhwaXJlc19hdCI6MTgwMDAwMzYwMCwibm9uY2UiOiIwMDExMjIzMzQ0NTU2Njc3ODg5OWFhYmJjY2RkZWVmZiIsInRyYWNlcGFyZW50IjoiMDAtMGFmNzY1MTkxNmNkNDNkZDg0NDhlYjIxMWM4MDMxOWMtYjdhZDZiNzE2OTIwMzMzMS0wMSJ9\",\"sig\":\"lDtAG-LchTlsMjkV8ShAonu9_JfKWT5IzR0f_95cVXVNSHbpAOfSESWChBBRaKZL37gdMenBhCAvcFyP_pYDAA\"}",
+    "expect": "ok",
+    "min_approvers": 1,
+    "name": "정상 1명",
+    "now": 1800000010
+  },
+  {
+    "envelope": "{\"v\":1,\"key_id\":\"bot-approval-test\",\"payload\":\"eyJwcm9wb3NhbF9pZCI6InByb3AtMDAwMSIsImFjdGlvbiI6ImNyZWF0ZV9pc3N1ZSIsInRhcmdldCI6ImJvdC1sb29wL2JvdC1ndWFyZCIsInJlYXNvbiI6InZlY3RvciIsImJvdW5kX3NoYSI6IiIsImFwcHJvdmVycyI6WyJhbGljZSIsImJvYiJdLCJhcHByb3ZlZF9hdCI6MTgwMDAwMDAwMCwiZXhwaXJlc19hdCI6MTgwMDAwMzYwMCwibm9uY2UiOiIwMDExMjIzMzQ0NTU2Njc3ODg5OWFhYmJjY2RkZWVmZiIsInRyYWNlcGFyZW50IjoiMDAtMGFmNzY1MTkxNmNkNDNkZDg0NDhlYjIxMWM4MDMxOWMtYjdhZDZiNzE2OTIwMzMzMS0wMSJ9\",\"sig\":\"qKP0_QUK96DnRPeJYTYjGmh98d5mQLaqVaW9TTEpHIfHx--lr3teYTjKxxWrkyTv3rrdF29QBfcHmFrz7DLUDg\"}",
+    "expect": "ok",
+    "min_approvers": 2,
+    "name": "정상 2명",
+    "now": 1800000010
+  },
+  {
+    "envelope": "{\"v\":1,\"key_id\":\"bot-approval-test\",\"payload\":\"eyJwcm9wb3NhbF9pZCI6InByb3AtMDAwMSIsImFjdGlvbiI6ImNyZWF0ZV9pc3N1ZSIsInRhcmdldCI6ImJvdC1sb29wL2JvdC1ndWFyRCIsInJlYXNvbiI6InZlY3RvciIsImJvdW5kX3NoYSI6IiIsImFwcHJvdmVycyI6WyJhbGljZSJdLCJhcHByb3ZlZF9hdCI6MTgwMDAwMDAwMCwiZXhwaXJlc19hdCI6MTgwMDAwMzYwMCwibm9uY2UiOiIwMDExMjIzMzQ0NTU2Njc3ODg5OWFhYmJjY2RkZWVmZiIsInRyYWNlcGFyZW50IjoiMDAtMGFmNzY1MTkxNmNkNDNkZDg0NDhlYjIxMWM4MDMxOWMtYjdhZDZiNzE2OTIwMzMzMS0wMSJ9\",\"sig\":\"lDtAG-LchTlsMjkV8ShAonu9_JfKWT5IzR0f_95cVXVNSHbpAOfSESWChBBRaKZL37gdMenBhCAvcFyP_pYDAA\"}",
+    "expect": "bad_signature",
+    "min_approvers": 1,
+    "name": "필드 변조",
+    "now": 1800000010
+  },
+  {
+    "envelope": "{\"v\":1,\"key_id\":\"bot-approval-test\",\"payload\":\"eyJwcm9wb3NhbF9pZCI6InByb3AtMDAwMSIsImFjdGlvbiI6ImNyZWF0ZV9pc3N1ZSIsInRhcmdldCI6ImJvdC1sb29wL2JvdC1ndWFyZCIsInJlYXNvbiI6InZlY3RvciIsImJvdW5kX3NoYSI6IiIsImFwcHJvdmVycyI6WyJhbGljZSJdLCJhcHByb3ZlZF9hdCI6MTgwMDAwMDAwMCwiZXhwaXJlc19hdCI6MTgwMDAwMzYwMCwibm9uY2UiOiIwMDExMjIzMzQ0NTU2Njc3ODg5OWFhYmJjY2RkZWVmZiIsInRyYWNlcGFyZW50IjoiMDAtMGFmNzY1MTkxNmNkNDNkZDg0NDhlYjIxMWM4MDMxOWMtYjdhZDZiNzE2OTIwMzMzMS0wMSJ9\",\"sig\":\"lDtAG-LchTlsMjkV8ShAonu9_JfKWT5IzR0f_95cVXVNSHbpAOfSESWChBBRaKZL37gdMenBhCAvcFyP_pYDAA\"}",
+    "expect": "expired",
+    "min_approvers": 1,
+    "name": "만료",
+    "now": 1800003600
+  },
+  {
+    "envelope": "{\"v\":1,\"key_id\":\"bot-approval-test\",\"payload\":\"eyJwcm9wb3NhbF9pZCI6InByb3AtMDAwMSIsImFjdGlvbiI6ImNyZWF0ZV9pc3N1ZSIsInRhcmdldCI6ImJvdC1sb29wL2JvdC1ndWFyZCIsInJlYXNvbiI6InZlY3RvciIsImJvdW5kX3NoYSI6IiIsImFwcHJvdmVycyI6WyJhbGljZSJdLCJhcHByb3ZlZF9hdCI6MTgwMDAwMDAwMCwiZXhwaXJlc19hdCI6MTgwMDAwMzYwMCwibm9uY2UiOiIwMDExMjIzMzQ0NTU2Njc3ODg5OWFhYmJjY2RkZWVmZiIsInRyYWNlcGFyZW50IjoiMDAtMGFmNzY1MTkxNmNkNDNkZDg0NDhlYjIxMWM4MDMxOWMtYjdhZDZiNzE2OTIwMzMzMS0wMSJ9\",\"sig\":\"lDtAG-LchTlsMjkV8ShAonu9_JfKWT5IzR0f_95cVXVNSHbpAOfSESWChBBRaKZL37gdMenBhCAvcFyP_pYDAA\"}",
+    "expect": "too_few_approvers",
+    "min_approvers": 2,
+    "name": "승인자 부족",
+    "now": 1800000010
+  },
+  {
+    "envelope": "{\"v\":1,\"key_id\":\"bot-approval-test\",\"payload\":\"eyJleHRyYSI6MSwicHJvcG9zYWxfaWQiOiJwcm9wLTAwMDEiLCJhY3Rpb24iOiJjcmVhdGVfaXNzdWUiLCJ0YXJnZXQiOiJib3QtbG9vcC9ib3QtZ3VhcmQiLCJyZWFzb24iOiJ2ZWN0b3IiLCJib3VuZF9zaGEiOiIiLCJhcHByb3ZlcnMiOlsiYWxpY2UiXSwiYXBwcm92ZWRfYXQiOjE4MDAwMDAwMDAsImV4cGlyZXNfYXQiOjE4MDAwMDM2MDAsIm5vbmNlIjoiMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiY2NkZGVlZmYiLCJ0cmFjZXBhcmVudCI6IjAwLTBhZjc2NTE5MTZjZDQzZGQ4NDQ4ZWIyMTFjODAzMTljLWI3YWQ2YjcxNjkyMDMzMzEtMDEifQ\",\"sig\":\"SEg24pAJWZchLvPZzFaV6pmA9bWXp-sLBUHuW1nKPfvr58Pza0kLt1fhJF7q9HCQ_n1s9QgOuD3KoJgqi6vlDQ\"}",
+    "expect": "malformed_payload",
+    "min_approvers": 1,
+    "name": "payload 모르는 필드",
+    "now": 1800000010
+  },
+  {
+    "envelope": "{\"v\":1,\"key_id\":\"bot-approval-test\",\"payload\":\"eyJwcm9wb3NhbF9pZCI6InByb3AtMDAwMSIsImFjdGlvbiI6ImNyZWF0ZV9pc3N1ZSIsInRhcmdldCI6ImJvdC1sb29wL2JvdC1ndWFyZCIsInJlYXNvbiI6InZlY3RvciIsImJvdW5kX3NoYSI6IiIsImFwcHJvdmVycyI6WyJhbGljZSJdLCJhcHByb3ZlZF9hdCI6MTgwMDAwMDAwMCwiZXhwaXJlc19hdCI6MTgwMDAwMzYwMCwibm9uY2UiOiIwMDExMjIzMzQ0NTU2Njc3ODg5OWFhYmJjY2RkZWVmZiIsInRyYWNlcGFyZW50IjoiMDAtMGFmNzY1MTkxNmNkNDNkZDg0NDhlYjIxMWM4MDMxOWMtYjdhZDZiNzE2OTIwMzMzMS0wMSJ9\",\"sig\":\"PIysn46QBNMJl9YOJvKh5beyXl0-aOvqPAySe_LqueGolSRbCI9TC02zxWR9h56iDoolhotZYusc5aaSpEGkAA\"}",
+    "expect": "bad_signature",
+    "min_approvers": 1,
+    "name": "위조 서명",
+    "now": 1800000010
+  }
+]

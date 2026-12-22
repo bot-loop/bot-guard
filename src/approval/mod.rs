@@ -1,0 +1,115 @@
+//! 승인 문서 해석과 ed25519 검증. 형식은 README 「승인 문서 형식 v1」.
+//!
+//! 서명은 정규화 JSON이 아니라 payload 바이트 그대로에 한다. 서명을 확인하기 전에는
+//! payload를 해석하지 않는다.
+
+mod envelope;
+mod error;
+mod fields;
+
+use ed25519_dalek::Signature;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+use crate::config::ApprovalConfig;
+pub(crate) use envelope::decode_key_bytes;
+pub use error::ApprovalError;
+
+/// 서명 대상 앞에 붙이는 도메인 분리 접두사. 다른 용도의 서명을 승인으로 재사용하지 못하게 한다.
+pub const DOMAIN: &[u8] = b"bot-loop/approval/v1\0";
+pub const MAX_ENVELOPE_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Approval {
+    pub proposal_id: String,
+    pub action: String,
+    pub target: String,
+    pub reason: String,
+    pub bound_sha: String,
+    pub approvers: Vec<String>,
+    pub approved_at: i64,
+    pub expires_at: i64,
+    pub nonce: String,
+    pub traceparent: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verified {
+    pub approval: Approval,
+    pub key_id: String,
+}
+
+/// 모르는 필드, 중복 키(serde derive가 거부), 뒤에 붙은 비공백 바이트를 거부하는 JSON 해석.
+pub(crate) fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let value = T::deserialize(&mut de).map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
+    Ok(value)
+}
+
+/// 검사 순서는 설계 「검사 순서」 표와 같다. 서명 확인 전에는 payload를 해석하지 않는다.
+pub fn verify(
+    envelope_bytes: &[u8],
+    cfg: &ApprovalConfig,
+    now_unix: i64,
+) -> Result<Verified, ApprovalError> {
+    // 1
+    if envelope_bytes.len() > MAX_ENVELOPE_BYTES {
+        return Err(ApprovalError::TooLarge {
+            len: envelope_bytes.len(),
+        });
+    }
+    // 2
+    let env = envelope::parse(envelope_bytes)?;
+    // 3
+    if env.v != 1 {
+        return Err(ApprovalError::UnsupportedVersion(env.v));
+    }
+    // 4
+    let key = cfg
+        .keys
+        .get(&env.key_id)
+        .ok_or_else(|| ApprovalError::UnknownKey(env.key_id.clone()))?;
+    // 5
+    let sig = envelope::decode_sig(&env.sig)?;
+    let payload = envelope::decode_payload(&env.payload)?;
+    // 6
+    let mut signed = Vec::with_capacity(DOMAIN.len() + payload.len());
+    signed.extend_from_slice(DOMAIN);
+    signed.extend_from_slice(&payload);
+    key.verify_strict(&signed, &Signature::from_bytes(&sig))
+        .map_err(|_| ApprovalError::BadSignature)?;
+    // 7: 여기서부터 payload는 서명된 바이트다.
+    let approval: Approval = parse_json(&payload).map_err(ApprovalError::MalformedPayload)?;
+    // 8
+    fields::check(&approval, cfg.max_ttl_secs)?;
+    // 9
+    if approval.approved_at > now_unix.saturating_add(cfg.clock_skew_secs) {
+        return Err(ApprovalError::NotYetValid {
+            approved_at: approval.approved_at,
+            now: now_unix,
+        });
+    }
+    // 10
+    if now_unix >= approval.expires_at {
+        return Err(ApprovalError::Expired {
+            expires_at: approval.expires_at,
+            now: now_unix,
+        });
+    }
+    // 11: 중복 승인자는 8에서 이미 거부했으므로 길이가 곧 서로 다른 승인자 수다.
+    if approval.approvers.len() < cfg.min_approvers {
+        return Err(ApprovalError::TooFewApprovers {
+            got: approval.approvers.len(),
+            need: cfg.min_approvers,
+        });
+    }
+    Ok(Verified {
+        approval,
+        key_id: env.key_id,
+    })
+}
+
+#[cfg(test)]
+mod tests;
