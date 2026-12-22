@@ -1,0 +1,20 @@
+version = 1
+
+[upstreams.github]
+base_url = "https://api.github.com"
+token_file = "/run/bot-guard/github-read-token"
+accept = "application/vnd.github+json"
+
+[[tools]]
+name = "github_get_issue"
+upstream = "github"
+path = "/repos/{repo}/issues/{number}"
+
+[tools.args.repo]
+kind = "one_of"
+values = ["example-org/example-repo"]
+
+[tools.args.number]
+kind = "integer"
+min = 1
+max = 9007199254740991

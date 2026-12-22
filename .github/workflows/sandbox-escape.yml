@@ -5,7 +5,9 @@ on:
       - scripts/sandbox-escape.sh
       - .github/workflows/sandbox-escape.yml
       - scripts/sandbox-launcher.sh
+      - scripts/proxy-sandbox.sh
       - src/sandbox/**
+      - src/proxy/**
       - src/main.rs
       - Cargo.lock
   workflow_dispatch:
@@ -50,7 +52,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: 런처 빌드
         run: cargo build --locked
-      - name: 런처 시나리오
+      - name: 런처와 프록시 시나리오
         shell: bash
         run: |
           # GitHub 러너가 물려주는 디스크립터를 닫는다. 남아 있으면 런처가 Linux에서 거부한다(255는 bash가 쓰는 번호)
@@ -60,6 +62,9 @@ jobs:
               if [ "$n" -gt 2 ] && [ "$n" -ne 255 ]; then eval "exec $n>&-"; fi
             done
           fi
-          SRT_PKG="$HOME/.cache/botloop/srt/node_modules/@anthropic-ai/sandbox-runtime" \
-            NODE_BIN="$(node -p 'fs.realpathSync(process.execPath)')" \
-            BOT_GUARD="$PWD/target/debug/bot-guard" scripts/sandbox-launcher.sh
+          export SRT_PKG="$HOME/.cache/botloop/srt/node_modules/@anthropic-ai/sandbox-runtime"
+          export NODE_BIN="$(node -p 'fs.realpathSync(process.execPath)')"
+          export BOT_GUARD="$PWD/target/debug/bot-guard"
+          scripts/sandbox-launcher.sh
+          # 같은 단계에 두어 위에서 닫은 디스크립터 상태로 돌린다
+          scripts/proxy-sandbox.sh

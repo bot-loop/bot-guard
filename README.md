@@ -49,7 +49,9 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 | `src/sandbox/`, `src/main.rs` | `bot-guard run`, 정책 해석과 검사, srt 백엔드 | 있음 |
 | `testdata/sandbox/` | 정책 예시, 테스트용 가짜 srt | 있음 |
 | `scripts/sandbox-launcher.sh` | 실제 srt로 런처의 격리 확인 | 있음 |
-| `src/proxy/` | 읽기 전용 도구 프록시와 MCP 노출 | 계획 |
+| `src/proxy/` | 읽기 전용 도구 프록시(`bot-guard proxy`). MCP 노출은 #19 | 있음 |
+| `testdata/proxy/` | 프록시 설정 예시 | 있음 |
+| `scripts/proxy-sandbox.sh` | 실제 srt 안에서 프록시에만 닿는지 확인 | 있음 |
 | `guard.toml.example` | 동작 허용 목록 예시 | 계획 |
 | `docs/decisions/` | 샌드박스 방식 결정 등 | 계획 |
 
@@ -113,6 +115,86 @@ node = "/opt/node/bin/node"
 | 125 | 런처의 거부. 표준 오류 마지막 줄이 `bot-guard: refused: <코드>: <설명>` |
 | 126, 127 | 명령을 실행할 수 없음, 찾을 수 없음 |
 | 128+n | 신호 n으로 종료. 런처가 SIGHUP·SIGINT·SIGTERM을 받은 실행은 129·130·143 |
+
+## 도구 프록시
+
+```sh
+bot-guard proxy --config <파일> --listen <unix 소켓 절대 경로 또는 127.0.0.1:포트>
+```
+
+- 도구 이름과 인자를 받아 설정에 적힌 GET 요청 하나로 바꿔 실행. 설정에 없는 도구, 규칙에 맞지 않는 인자는 상류에 보내기 전에 거부
+- 준비가 끝나면 표준 오류에 `bot-guard: proxy: listening <주소>`. 시작 거부는 종료 코드 125, SIGTERM·SIGINT는 143·130
+- 유닉스 소켓 권한은 0660. TCP는 `127.0.0.1`만 받음
+- 계약 전체(값 규칙, 응답 판정, 시작 거부 코드)는 [설계 문서](docs/design/tasks/bg-16.md)
+
+설정 파일(`testdata/proxy/proxy.toml`). 모든 필드가 필수이고 모르는 필드는 거부한다. 저장소에는 시험용 예시만 있고 기본 도구는 없다(#17).
+
+```toml
+version = 1
+
+[upstreams.github]
+base_url = "https://api.github.com"
+token_file = "/run/bot-guard/github-read-token"
+accept = "application/vnd.github+json"
+
+[[tools]]
+name = "github_get_issue"
+upstream = "github"
+path = "/repos/{repo}/issues/{number}"
+
+[tools.args.repo]
+kind = "one_of"
+values = ["example-org/example-repo"]
+
+[tools.args.number]
+kind = "integer"
+min = 1
+max = 9007199254740991
+```
+
+| 인자 `kind` | 받는 값 |
+|---|---|
+| `one_of` | `values`에 있는 문자열 |
+| `integer` | `min` 이상 `max` 이하 정수 |
+| `segment` | 1~128바이트 `[A-Za-z0-9._-]`, `.`와 `..` 제외 |
+
+토큰 파일:
+
+- 일반 파일(심볼릭 링크는 따라감), 그룹 쓰기와 다른 사용자 권한 없음(`mode & 0o027 == 0`). 내용은 16~4096바이트 `[A-Za-z0-9._-]`와 끝 줄바꿈 하나까지
+- 호출마다 다시 읽어 교체한 토큰이 재시작 없이 쓰임
+- 발급할 때 읽기 전용 권한인지 확인. 프록시는 확인하지 못함
+- 프록시는 에이전트와 다른 OS 사용자로 띄움. 코드로 강제하지 않음
+- 샌드박스 정책의 `read`·`write` 아래에 두지 않음. 런처는 토큰 위치를 몰라 확인하지 못함
+
+호출:
+
+```sh
+curl --noproxy '' -H 'Content-Type: application/json' \
+  -d '{"tool":"github_get_issue","args":{"repo":"example-org/example-repo","number":16}}' \
+  http://127.0.0.1:20950/v1/call
+```
+
+```json
+{"ok":true,"body":"<상류 본문 문자열>"}
+{"ok":false,"error":{"code":"upstream_status","status":404}}
+```
+
+| HTTP | 코드 |
+|---|---|
+| 400 | `bad_request` |
+| 403 | `origin_refused`, `unknown_tool`, `bad_args` |
+| 404, 405 | `not_found`, `method_not_allowed` |
+| 408, 415 | `request_timeout`, `unsupported_media_type` |
+| 413, 431 | `request_too_large` |
+| 502 | `upstream_redirect`, `upstream_status`, `upstream_not_text`, `upstream_too_large`, `upstream_unreachable`, `response_withheld` |
+| 503, 504 | `busy`, `token_unavailable`, `upstream_timeout` |
+
+샌드박스에서 닿는 방법:
+
+- 정책의 `network.domains`에 `127.0.0.1:<프록시 포트>`를 적음. 포트 생략, 다른 IP, `localhost`는 거부
+- 런처는 그 포트에 무엇이 듣는지 확인하지 않음. 도구 프록시 포트만 적음
+- srt가 `NO_PROXY`에 `127.0.0.1`을 넣으므로 클라이언트는 `NO_PROXY`를 무시하고 `HTTP_PROXY`를 써야 함(`curl --noproxy ''`)
+- TCP로 열면 같은 호스트의 다른 사용자도 도구를 부를 수 있음. 허용 목록 안의 읽기만 되고 토큰은 나가지 않음
 
 ## 승인 문서 형식 v2
 
@@ -237,6 +319,8 @@ cargo test --all-targets --locked
 - `scripts/sandbox-launcher.sh`를 macOS arm64와 Ubuntu 24.04 arm64 가상 머신에서 돌렸다. x86_64 Linux는 CI에서 확인한다. 실제 운영 호스트와 다른 배포판은 확인하지 못했다
 - Ubuntu의 AppArmor 사용자 네임스페이스 제한이 켜져 있으면 `backend_probe`로 거부한다. 운영 호스트의 조건은 #12에서 정한다
 - `cargo test`는 가짜 srt를 쓴다. 통과해도 격리를 확인한 것이 아니다
+- 도구 프록시는 macOS에서 시험용 상류로 `cargo test`와 `scripts/proxy-sandbox.sh`(srt 0.0.84)를 확인했다. Linux는 CI에서 확인한다. 실제 읽기 토큰으로 하는 GitHub 조회는 확인하지 못했다
+- 프록시의 유출 검사는 자기 토큰의 원문만 찾는다. 상류가 다른 모양으로 바꿔 돌려주거나 본문에 든 다른 비밀값은 걸리지 않는다
 - 런처가 SIGKILL로 죽으면 명령이 남는다. 감독 프로세스가 cgroup이나 컨테이너 단위로 끝내야 한다
 - macOS에서 명령이 새 세션을 만들어 프로세스 그룹을 벗어나는 경우의 정리는 확인하지 못했다
 - macOS 키체인 항목을 읽을 수 있는지 확인하지 못했다(#13). 확인 전까지 macOS 키체인에 변경 토큰을 두지 않는다

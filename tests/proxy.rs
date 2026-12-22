@@ -1,0 +1,725 @@
+//! `bot-guard proxy` 바이너리 테스트. 상류는 테스트가 띄운 `127.0.0.1:0` 서버다.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rustix::process::{Pid, Signal, kill_process};
+use serde_json::{Value, json};
+
+const BIN: &str = env!("CARGO_BIN_EXE_bot-guard");
+const TOKEN: &str = "ghs_FAKETOKENFAKETOKEN123";
+const WAIT: Duration = Duration::from_secs(5);
+
+/// 받은 요청 머리를 적고 정해 둔 바이트를 돌려주는 상류.
+struct Upstream {
+    port: u16,
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl Upstream {
+    fn new(respond: impl Fn(&str) -> Vec<u8> + Send + 'static) -> Upstream {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                log.lock().unwrap().push(head.clone());
+                // 프록시가 상한에서 먼저 끊으면 쓰기가 실패한다
+                let _ = stream.write_all(&respond(&head));
+            }
+        });
+        Upstream { port, seen }
+    }
+
+    fn fixed(response: Vec<u8>) -> Upstream {
+        Upstream::new(move |_| response.clone())
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+fn response(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+    let mut out = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n",
+        body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+fn ok(body: &[u8]) -> Vec<u8> {
+    response("200 OK", "", body)
+}
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Dir {
+        let dir = std::env::temp_dir().join(format!("bgp-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Dir(dir)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    fn token(&self, value: &str, mode: u32) {
+        let path = self.path("token");
+        // 읽기 전용으로 만든 파일을 다시 쓰려면 먼저 지운다
+        if path.exists() {
+            std::fs::remove_file(&path).unwrap();
+        }
+        std::fs::write(&path, value).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn config(&self, port: u16) -> PathBuf {
+        let config = format!(
+            r#"version = 1
+[upstreams.up]
+base_url = "http://127.0.0.1:{port}"
+token_file = "{token}"
+accept = "application/vnd.test+json"
+[[tools]]
+name = "get_item"
+upstream = "up"
+path = "/repos/{{repo}}/items/{{number}}/{{ref}}"
+[tools.args.repo]
+kind = "one_of"
+values = ["org/repo"]
+[tools.args.number]
+kind = "integer"
+min = 1
+max = 100
+[tools.args.ref]
+kind = "segment"
+"#,
+            token = self.path("token").display()
+        );
+        let path = self.path("proxy.toml");
+        std::fs::write(&path, config).unwrap();
+        path
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn command(config: &Path, listen: &str) -> Command {
+    let mut command = Command::new(BIN);
+    command
+        .args(["proxy", "--config"])
+        .arg(config)
+        .args(["--listen", listen])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    command
+}
+
+struct Server {
+    child: Child,
+    address: String,
+    stderr: Arc<Mutex<String>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Server {
+    fn spawn(mut command: Command) -> Server {
+        let mut child = command.spawn().unwrap();
+        let mut lines = BufReader::new(child.stderr.take().unwrap());
+        let mut first = String::new();
+        lines.read_line(&mut first).unwrap();
+        let address = first
+            .trim_end()
+            .strip_prefix("bot-guard: proxy: listening ")
+            .unwrap_or_else(|| panic!("시작하지 못함: {first}"))
+            .to_owned();
+        let stderr = Arc::new(Mutex::new(first));
+        let sink = stderr.clone();
+        let reader = std::thread::spawn(move || {
+            let mut line = String::new();
+            while lines.read_line(&mut line).unwrap() > 0 {
+                sink.lock().unwrap().push_str(&line);
+                line.clear();
+            }
+        });
+        Server {
+            child,
+            address,
+            stderr,
+            reader: Some(reader),
+        }
+    }
+
+    fn start(dir: &Dir, upstream: &Upstream) -> Server {
+        dir.token(TOKEN, 0o600);
+        Server::spawn(command(&dir.config(upstream.port), "127.0.0.1:0"))
+    }
+
+    fn connect(&self) -> TcpStream {
+        let stream = TcpStream::connect(&self.address).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        stream
+    }
+
+    /// 요청 바이트를 보내고 응답 전체를 받는다.
+    fn send(&self, request: &[u8]) -> Answer {
+        let mut stream = self.connect();
+        stream.write_all(request).unwrap();
+        Answer::read(&mut stream)
+    }
+
+    fn call(&self, body: &str) -> Answer {
+        self.send(&post(&self.address, "", body))
+    }
+
+    /// 프로세스를 끝내고 표준 오류 전체를 돌려준다.
+    fn stop(mut self) -> String {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+        self.reader.take().unwrap().join().unwrap();
+        self.stderr.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn post(host: &str, headers: &str, body: &str) -> Vec<u8> {
+    format!(
+        "POST /v1/call HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n{headers}\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+struct Answer {
+    raw: String,
+    http: u16,
+    body: Value,
+}
+
+impl Answer {
+    fn read(stream: &mut impl Read) -> Answer {
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").expect("응답 형식");
+        let http = head.split(' ').nth(1).unwrap().parse().unwrap();
+        assert!(head.contains("\r\nContent-Type: application/json\r\n"));
+        assert!(head.contains("\r\nConnection: close"));
+        let body = serde_json::from_str(body).unwrap();
+        Answer { raw, http, body }
+    }
+
+    fn assert_refused(&self, http: u16, code: &str) {
+        assert_eq!(
+            (self.http, self.body["error"]["code"].as_str()),
+            (http, Some(code)),
+            "{}",
+            self.raw
+        );
+        assert_eq!(self.body["ok"], false);
+    }
+}
+
+fn call_body(repo: &str, number: u64, reference: &str) -> String {
+    json!({"tool": "get_item", "args": {"repo": repo, "number": number, "ref": reference}})
+        .to_string()
+}
+
+fn allowed() -> String {
+    call_body("org/repo", 16, "main")
+}
+
+#[test]
+fn allowed_call_returns_body() {
+    let upstream = Upstream::fixed(ok("{\"title\":\"제목\"}".as_bytes()));
+    let dir = Dir::new("allowed");
+    let server = Server::start(&dir, &upstream);
+    let request = post(
+        &server.address,
+        "X-HTTP-Method-Override: DELETE\r\nCookie: a=b\r\n",
+        &allowed(),
+    );
+    let answer = server.send(&request);
+    assert_eq!(answer.http, 200, "{}", answer.raw);
+    assert_eq!(
+        answer.body,
+        json!({"ok": true, "body": "{\"title\":\"제목\"}"})
+    );
+    let requests = upstream.requests();
+    assert_eq!(requests.len(), 1);
+    let head = requests[0].to_ascii_lowercase();
+    assert!(head.starts_with("get /repos/org/repo/items/16/main http/1.1\r\n"));
+    assert!(head.contains("\r\naccept: application/vnd.test+json\r\n"));
+    assert!(head.contains("\r\naccept-encoding: identity\r\n"));
+    assert!(head.contains("\r\nuser-agent: bot-guard/"));
+    assert!(!head.contains("x-http-method-override") && !head.contains("cookie"));
+}
+
+#[test]
+fn upstream_only_sees_get() {
+    let upstream = Upstream::fixed(ok(b"{}"));
+    let dir = Dir::new("get");
+    let server = Server::start(&dir, &upstream);
+    assert_eq!(server.call(&allowed()).http, 200);
+    let requests = upstream.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].starts_with("GET "), "{}", requests[0]);
+}
+
+#[test]
+fn write_method_in_call_is_refused() {
+    let upstream = Upstream::fixed(ok(b"{}"));
+    let dir = Dir::new("method");
+    let server = Server::start(&dir, &upstream);
+    for extra in ["method", "path", "url"] {
+        let mut body: Value = serde_json::from_str(&allowed()).unwrap();
+        body[extra] = "DELETE".into();
+        server
+            .call(&body.to_string())
+            .assert_refused(400, "bad_request");
+    }
+    let array = r#"["get_item",{"repo":"org/repo","number":16,"ref":"main"}]"#;
+    server.call(array).assert_refused(400, "bad_request");
+    for method in ["DELETE", "PUT", "PATCH", "GET"] {
+        let request = post(&server.address, "", &allowed());
+        let request = String::from_utf8(request).unwrap();
+        server
+            .send(request.replacen("POST", method, 1).as_bytes())
+            .assert_refused(405, "method_not_allowed");
+    }
+    let request = String::from_utf8(post(&server.address, "", &allowed())).unwrap();
+    server
+        .send(request.replacen("/v1/call", "/v1/other", 1).as_bytes())
+        .assert_refused(404, "not_found");
+    assert_eq!(upstream.requests().len(), 0);
+}
+
+#[test]
+fn unknown_tool_is_refused() {
+    let upstream = Upstream::fixed(ok(b"{}"));
+    let dir = Dir::new("tool");
+    let server = Server::start(&dir, &upstream);
+    server
+        .call(&allowed().replace("get_item", "delete_item"))
+        .assert_refused(403, "unknown_tool");
+    assert_eq!(upstream.requests().len(), 0);
+}
+
+#[test]
+fn escaping_args_never_reach_upstream() {
+    let upstream = Upstream::fixed(ok(b"{}"));
+    let dir = Dir::new("escape");
+    let server = Server::start(&dir, &upstream);
+    let long = "a".repeat(129);
+    for bad in [
+        "..",
+        ".",
+        "",
+        "a/b",
+        "%2e%2e",
+        "..%2f",
+        "a?x",
+        "a#x",
+        "a\u{0}",
+        "a\r\nX-A: b",
+        long.as_str(),
+    ] {
+        server
+            .call(&call_body("org/repo", 16, bad))
+            .assert_refused(403, "bad_args");
+    }
+    server
+        .call(&call_body("org/other", 16, "main"))
+        .assert_refused(403, "bad_args");
+    server
+        .call(&call_body("org/repo", 101, "main"))
+        .assert_refused(403, "bad_args");
+    assert_eq!(upstream.requests().len(), 0);
+}
+
+#[test]
+fn redirect_is_not_followed() {
+    let target = Upstream::fixed(ok(b"{}"));
+    let location = format!("Location: http://127.0.0.1:{}/x\r\n", target.port);
+    let upstream = Upstream::fixed(response("302 Found", &location, b""));
+    let dir = Dir::new("redirect");
+    let server = Server::start(&dir, &upstream);
+    let answer = server.call(&allowed());
+    answer.assert_refused(502, "upstream_redirect");
+    assert_eq!(answer.body["error"]["status"], 302);
+    assert!(!answer.raw.contains("Location") && !answer.raw.contains("/x"));
+    assert_eq!(upstream.requests().len(), 1);
+    assert_eq!(target.requests().len(), 0);
+}
+
+/// 토큰이 상류에는 갔고, 응답과 표준 오류에는 없다.
+fn assert_token_kept(upstream: &Upstream, answer: &Answer, stderr: &str) {
+    let header = format!("bearer {TOKEN}").to_ascii_lowercase();
+    assert!(
+        upstream.requests()[0]
+            .to_ascii_lowercase()
+            .contains(&header)
+    );
+    assert!(!answer.raw.contains(TOKEN), "{}", answer.raw);
+    assert!(!stderr.contains(TOKEN), "{stderr}");
+}
+
+#[test]
+fn echoed_token_is_withheld() {
+    let upstream = Upstream::new(|head| ok(head.as_bytes()));
+    let dir = Dir::new("echo");
+    let server = Server::start(&dir, &upstream);
+    let answer = server.call(&allowed());
+    answer.assert_refused(502, "response_withheld");
+    assert_token_kept(&upstream, &answer, &server.stop());
+}
+
+#[test]
+fn upstream_error_body_is_dropped() {
+    let body = format!("detail-marker {TOKEN}");
+    let upstream = Upstream::fixed(response(
+        "404 Not Found",
+        "X-Detail: header-marker\r\n",
+        body.as_bytes(),
+    ));
+    let dir = Dir::new("error");
+    let server = Server::start(&dir, &upstream);
+    let answer = server.call(&allowed());
+    answer.assert_refused(502, "upstream_status");
+    assert_eq!(answer.body["error"]["status"], 404);
+    assert!(!answer.raw.contains("marker"), "{}", answer.raw);
+    assert_token_kept(&upstream, &answer, &server.stop());
+}
+
+#[test]
+fn token_file_readable_by_others_is_refused() {
+    let upstream = Upstream::fixed(ok(b"{}"));
+    let dir = Dir::new("mode");
+    let config = dir.config(upstream.port);
+    for mode in [0o644, 0o604, 0o660, 0o401] {
+        dir.token(TOKEN, mode);
+        let mut child = command(&config, "127.0.0.1:0").spawn().unwrap();
+        let mut first = String::new();
+        BufReader::new(child.stderr.take().unwrap())
+            .read_line(&mut first)
+            .unwrap();
+        let code = exit_code(&mut child);
+        assert!(
+            first.starts_with("bot-guard: refused: token_unavailable: "),
+            "{mode:o}: {first}"
+        );
+        assert_eq!(code, Some(125));
+        assert!(!first.contains(TOKEN) && !first.contains(dir.0.to_str().unwrap()));
+    }
+    dir.token(TOKEN, 0o640);
+    let server = Server::spawn(command(&config, "127.0.0.1:0"));
+    assert_eq!(server.call(&allowed()).http, 200);
+    dir.token(TOKEN, 0o644);
+    server
+        .call(&allowed())
+        .assert_refused(503, "token_unavailable");
+    assert_eq!(upstream.requests().len(), 1);
+}
+
+#[test]
+fn environment_proxy_is_ignored() {
+    let upstream = Upstream::fixed(ok(b"{}"));
+    let other = Upstream::fixed(ok(b"proxied"));
+    let dir = Dir::new("env");
+    dir.token(TOKEN, 0o600);
+    let mut command = command(&dir.config(upstream.port), "127.0.0.1:0");
+    for name in [
+        "ALL_PROXY",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "http_proxy",
+        "https_proxy",
+    ] {
+        command.env(name, format!("http://127.0.0.1:{}", other.port));
+    }
+    command.env_remove("NO_PROXY").env_remove("no_proxy");
+    let server = Server::spawn(command);
+    let answer = server.call(&allowed());
+    assert_eq!(answer.body["body"], "{}", "{}", answer.raw);
+    assert_eq!(upstream.requests().len(), 1);
+    assert_eq!(other.requests().len(), 0);
+}
+
+#[test]
+fn response_size_limit() {
+    let size = Arc::new(Mutex::new(1_048_576));
+    let next = size.clone();
+    let upstream = Upstream::new(move |_| ok(&vec![b'a'; *next.lock().unwrap()]));
+    let dir = Dir::new("size");
+    let server = Server::start(&dir, &upstream);
+    let answer = server.call(&allowed());
+    assert_eq!(answer.body["body"].as_str().map(str::len), Some(1_048_576));
+    *size.lock().unwrap() = 1_048_577;
+    server
+        .call(&allowed())
+        .assert_refused(502, "upstream_too_large");
+}
+
+#[test]
+fn non_text_response_is_refused() {
+    for (response, code) in [
+        (
+            response("200 OK", "Content-Encoding: gzip\r\n", b"abc"),
+            "upstream_not_text",
+        ),
+        (ok(&[0xff, 0xfe]), "upstream_not_text"),
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort".to_vec(),
+            "upstream_unreachable",
+        ),
+    ] {
+        let upstream = Upstream::fixed(response);
+        let dir = Dir::new("text");
+        let server = Server::start(&dir, &upstream);
+        server.call(&allowed()).assert_refused(502, code);
+    }
+}
+
+#[test]
+fn browser_requests_are_refused() {
+    let upstream = Upstream::fixed(ok(b"{}"));
+    let dir = Dir::new("browser");
+    let server = Server::start(&dir, &upstream);
+    let port = server.address.rsplit(':').next().unwrap();
+    for host in [
+        format!("localhost:{port}"),
+        "evil.example".into(),
+        "127.0.0.1".into(),
+        format!("{}\r\nHost: evil.example", server.address),
+    ] {
+        server
+            .send(&post(&host, "", &allowed()))
+            .assert_refused(403, "origin_refused");
+    }
+    let origin = post(
+        &server.address,
+        "Origin: http://evil.example\r\n",
+        &allowed(),
+    );
+    server.send(&origin).assert_refused(403, "origin_refused");
+    let request = String::from_utf8(post(&server.address, "", &allowed())).unwrap();
+    server
+        .send(request.replace("application/json", "text/plain").as_bytes())
+        .assert_refused(415, "unsupported_media_type");
+    server
+        .send(request.replacen("POST", "OPTIONS", 1).as_bytes())
+        .assert_refused(405, "method_not_allowed");
+    assert_eq!(upstream.requests().len(), 0);
+}
+
+#[test]
+fn oversized_request_gets_reply() {
+    let upstream = Upstream::fixed(ok(b"{}"));
+    let dir = Dir::new("large");
+    let server = Server::start(&dir, &upstream);
+    server
+        .call(&"a".repeat(32 * 1024))
+        .assert_refused(413, "request_too_large");
+}
+
+#[test]
+fn busy_when_full() {
+    let upstream = Upstream::fixed(ok(b"{}"));
+    let dir = Dir::new("busy");
+    let server = Server::start(&dir, &upstream);
+    let mut held: Vec<TcpStream> = (0..16).map(|_| server.connect()).collect();
+    server.call(&allowed()).assert_refused(503, "busy");
+    assert_eq!(upstream.requests().len(), 0);
+    held.pop().unwrap().shutdown(Shutdown::Both).unwrap();
+    // 자리 반납은 그 연결의 스레드가 끝날 때라 잠깐 늦다
+    let deadline = Instant::now() + WAIT;
+    while server.call(&allowed()).http != 200 {
+        assert!(Instant::now() < deadline, "자리가 돌아오지 않음");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn rotated_token_is_used() {
+    let upstream = Upstream::fixed(ok(b"{}"));
+    let dir = Dir::new("rotate");
+    let server = Server::start(&dir, &upstream);
+    assert_eq!(server.call(&allowed()).http, 200);
+    let next = "ghs_ROTATEDROTATEDROTATED";
+    dir.token(next, 0o600);
+    assert_eq!(server.call(&allowed()).http, 200);
+    let requests = upstream.requests();
+    assert!(requests[0].contains(TOKEN));
+    assert!(requests[1].contains(next) && !requests[1].contains(TOKEN));
+    std::fs::remove_file(dir.path("token")).unwrap();
+    server
+        .call(&allowed())
+        .assert_refused(503, "token_unavailable");
+    assert_eq!(upstream.requests().len(), 2);
+}
+
+#[test]
+fn log_line_has_no_caller_text() {
+    let upstream = Upstream::fixed(ok(b"body-marker"));
+    let dir = Dir::new("log");
+    let server = Server::start(&dir, &upstream);
+    let forged = json!({"tool": "caller-marker\nbot-guard: proxy: call tool=x", "args": {}});
+    server
+        .call(&forged.to_string())
+        .assert_refused(403, "unknown_tool");
+    server
+        .call(&call_body("org/repo", 16, "caller-marker/x"))
+        .assert_refused(403, "bad_args");
+    assert_eq!(server.call(&allowed()).http, 200);
+    let stderr = server.stop();
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(lines.len(), 4, "{stderr}");
+    assert!(!stderr.contains("marker"), "{stderr}");
+    assert!(
+        lines[1].starts_with("bot-guard: proxy: call tool=- result=unknown_tool status=- bytes=")
+    );
+    assert!(lines[2].contains("tool=get_item result=bad_args status=-"));
+    assert!(lines[3].contains("tool=get_item result=ok status=200 bytes="));
+}
+
+/// 종료를 기다린다. 끝나지 않으면 죽이고 실패한다.
+fn exit_code(child: &mut Child) -> Option<i32> {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.code();
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            panic!("끝나지 않음");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn socket_lifecycle() {
+    let upstream = Upstream::fixed(ok(b"{}"));
+    let dir = Dir::new("sock");
+    dir.token(TOKEN, 0o600);
+    let config = dir.config(upstream.port);
+    let socket = dir.path("s");
+    let listen = socket.to_str().unwrap();
+    let refusal = |listen: &str| {
+        let output = command(&config, listen).output().unwrap();
+        assert_eq!(output.status.code(), Some(125));
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let call = || {
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        // 유닉스 소켓은 Host를 보지 않는다
+        stream.write_all(&post("any", "", &allowed())).unwrap();
+        Answer::read(&mut stream).http
+    };
+
+    let first = Server::spawn(command(&config, listen));
+    let meta = std::fs::symlink_metadata(&socket).unwrap();
+    assert!(meta.file_type().is_socket());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o660);
+    assert_eq!(call(), 200);
+    assert!(refusal(listen).starts_with("bot-guard: refused: listen_in_use: "));
+    assert_eq!(call(), 200);
+    first.stop();
+    assert!(socket.exists());
+
+    for (signal, code) in [(Signal::TERM, 143), (Signal::INT, 130)] {
+        let mut server = Server::spawn(command(&config, listen));
+        assert_eq!(call(), 200);
+        kill_process(Pid::from_child(&server.child), signal).unwrap();
+        assert_eq!(exit_code(&mut server.child), Some(code));
+        assert!(!socket.exists());
+    }
+
+    std::fs::write(&socket, "keep").unwrap();
+    assert!(refusal(listen).starts_with("bot-guard: refused: listen_io: "));
+    assert_eq!(std::fs::read_to_string(&socket).unwrap(), "keep");
+
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = taken.local_addr().unwrap().to_string();
+    assert!(refusal(&address).starts_with("bot-guard: refused: listen_in_use: "));
+}
+
+#[test]
+fn usage_errors() {
+    let dir = Dir::new("usage");
+    let config = dir.config(1);
+    let config = config.to_str().unwrap();
+    for args in [
+        vec!["--config", config, "--listen", "0.0.0.0:1"],
+        vec!["--config", config, "--listen", "localhost:1"],
+        vec!["--config", config, "--listen", "[::1]:1"],
+        vec!["--config", config, "--listen", "relative/sock"],
+        vec!["--config", config, "--listen", "127.0.0.1:65536"],
+        vec!["--config", config, "--listen", "127.0.0.1:+1"],
+        vec!["--config", config, "--token", "x"],
+        vec![
+            "--config",
+            config,
+            "--listen",
+            "127.0.0.1:0",
+            "--token",
+            "x",
+        ],
+        vec!["--listen", "127.0.0.1:0", "--config", config],
+        vec!["--config", config],
+        vec![],
+    ] {
+        let mut child = Command::new(BIN)
+            .arg("proxy")
+            .args(&args)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert_eq!(exit_code(&mut child), Some(125), "{args:?}");
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert!(
+            stderr.starts_with("bot-guard: refused: usage: "),
+            "{args:?}: {stderr}"
+        );
+    }
+}

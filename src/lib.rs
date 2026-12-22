@@ -5,4 +5,5 @@
 pub mod approval;
 pub mod config;
 pub mod exec;
+pub mod proxy;
 pub mod sandbox;

@@ -1,19 +1,29 @@
-//! `bot-guard run --policy <파일> -- <명령> [인자...]`. 계약은 `docs/design/tasks/bg-11.md`.
+//! `bot-guard run --policy <파일> -- <명령> [인자...]`와
+//! `bot-guard proxy --config <파일> --listen <주소>`. 계약은 `docs/design/tasks/bg-11.md`, `bg-16.md`.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use bot_guard::proxy::{self, Listen};
 use bot_guard::sandbox::{self, Refusal};
 
 const USAGE: &str = "bot-guard run --policy <파일> -- <명령> [인자...]";
+const PROXY_USAGE: &str =
+    "bot-guard proxy --config <파일> --listen <유닉스 소켓 절대 경로 또는 127.0.0.1:포트>";
 
 /// 런처의 거부를 나타내는 종료 코드.
 const REFUSED: u8 = 125;
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    match parse(&args).and_then(|(policy, command)| sandbox::run(&policy, &command)) {
+    let outcome = match args.split_first() {
+        Some((sub, rest)) if sub == "proxy" => {
+            parse_proxy(rest).and_then(|(config, listen)| proxy::serve(&config, &listen))
+        }
+        _ => parse(&args).and_then(|(policy, command)| sandbox::run(&policy, &command)),
+    };
+    match outcome {
         Ok(code) => ExitCode::from(code),
         Err(refusal) => {
             eprintln!("bot-guard: refused: {refusal}");
@@ -46,4 +56,17 @@ fn parse(args: &[OsString]) -> Result<(PathBuf, Vec<String>), Refusal> {
         }
         _ => Err(usage()),
     }
+}
+
+/// `proxy` 뒤의 인자. 토큰을 받는 옵션은 없다.
+fn parse_proxy(args: &[OsString]) -> Result<(PathBuf, Listen), Refusal> {
+    let usage = || Refusal::new("usage", PROXY_USAGE);
+    let [config, file, listen, address] = args else {
+        return Err(usage());
+    };
+    if config != "--config" || listen != "--listen" {
+        return Err(usage());
+    }
+    let address = Listen::parse(address).ok_or_else(usage)?;
+    Ok((PathBuf::from(file), address))
 }
