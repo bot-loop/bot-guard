@@ -5,7 +5,8 @@ mod common;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use bot_guard::approval::{
-    Approval, ApprovalError, Attachment, MAX_ATTACHMENT_BYTES, MAX_SAFE_INT, ParamValue, verify,
+    ActionDef, ActionDefs, Approval, ApprovalError, Attachment, MAX_ATTACHMENT_BYTES, MAX_SAFE_INT,
+    ParamDef, ParamValue, card_canonical, verify,
 };
 use proptest::prelude::*;
 use serde_json::Value;
@@ -13,13 +14,16 @@ use serde_json::Value;
 const NOW: i64 = 1_800_000_010;
 
 fn valid_payload() -> String {
-    r#"{"proposal_id":"p-1","action":"create_issue","target":"t","reason":"","bound_sha":"","approvers":["alice"],"approved_at":1800000000,"expires_at":1800003600,"nonce":"00112233445566778899aabbccddeeff","traceparent":"","action_type_version":"0123456789abcdef","params":{},"attachments":[]}"#.to_string()
+    r#"{"proposal_id":"p-1","action":"create_issue","target":"t","reason":"","bound_sha":"","approvers":["alice"],"approved_at":1800000000,"expires_at":1800003600,"nonce":"00112233445566778899aabbccddeeff","traceparent":"","action_type_version":"0123456789abcdef","params":{},"attachments":[],"card_template":1,"card_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}"#.to_string()
 }
 
 fn param_value() -> impl Strategy<Value = ParamValue> {
     prop_oneof![
         "\\PC{0,200}".prop_map(ParamValue::Text),
         (-MAX_SAFE_INT..=MAX_SAFE_INT).prop_map(ParamValue::Int),
+        // 봉투 상한(16KiB)을 넘지 않는 크기. 집합이라 요소가 겹치지 않는다.
+        proptest::collection::btree_set("[^\\p{C}]{1,8}", 1..=4)
+            .prop_map(|s| ParamValue::List(s.into_iter().collect())),
     ]
 }
 
@@ -87,8 +91,9 @@ proptest! {
             ("[0-9a-f]{64}", 1..=MAX_ATTACHMENT_BYTES),
             0..=8,
         ),
+        description in "[ -~]{1,200}",
     ) {
-        let approval = Approval {
+        let mut approval = Approval {
             proposal_id, action, target, reason, bound_sha: sha,
             approvers: approvers.into_iter().collect(),
             approved_at, expires_at: approved_at + ttl, nonce, traceparent: String::new(),
@@ -97,7 +102,27 @@ proptest! {
                 .into_iter()
                 .map(|(name, (sha256, size))| Attachment { name, sha256, size })
                 .collect(),
+            card_template: 1,
+            card_sha256: String::new(),
         };
+        // 정의 순서는 payload 키 순서와 무관하므로 뒤집어 둔다.
+        let def = ActionDef {
+            action: approval.action.clone(),
+            version: approval.action_type_version.clone(),
+            description,
+            risk: "low".into(),
+            revert_kind: "none".into(),
+            revert_action: String::new(),
+            params: approval
+                .params
+                .keys()
+                .rev()
+                .map(|name| ParamDef { name: name.clone(), kind: "string".into() })
+                .collect(),
+        };
+        approval.card_sha256 = common::card_sha256(&card_canonical(&approval, &def).unwrap());
+        let mut cfg = common::cfg(1);
+        cfg.actions = ActionDefs::new(vec![def]).unwrap();
         let params: serde_json::Map<String, Value> = approval
             .params
             .iter()
@@ -105,6 +130,7 @@ proptest! {
                 let v = match v {
                     ParamValue::Text(s) => Value::from(s.as_str()),
                     ParamValue::Int(n) => Value::from(*n),
+                    ParamValue::List(items) => Value::from(items.clone()),
                 };
                 (k.clone(), v)
             })
@@ -122,8 +148,9 @@ proptest! {
             "nonce": approval.nonce, "traceparent": approval.traceparent,
             "action_type_version": approval.action_type_version,
             "params": params, "attachments": attachments,
+            "card_template": approval.card_template, "card_sha256": approval.card_sha256,
         }).to_string();
-        let got = verify(&common::sign(payload.as_bytes()), &common::cfg(1), approved_at + 1);
+        let got = verify(&common::sign(payload.as_bytes()), &cfg, approved_at + 1);
         prop_assert_eq!(got.map(|v| v.approval), Ok(approval));
     }
 
@@ -135,8 +162,8 @@ proptest! {
         prop_assert!(
             matches!(
                 got,
-                Ok(_)
-                    | Err(ApprovalError::MalformedPayload(_)
+                Err(ApprovalError::CardMismatch
+                    | ApprovalError::MalformedPayload(_)
                         | ApprovalError::InvalidField { field: "params", .. }
                         | ApprovalError::TooLarge { .. })
             ),

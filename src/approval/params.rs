@@ -1,19 +1,21 @@
-//! `params` 값. 문자열과 정수만 있고 중복 키를 거부한다.
+//! `params` 값. 문자열, 정수, 문자열 배열만 있고 중복 키를 거부한다.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::fmt;
 
-use serde::Deserialize;
-use serde::de::{Deserializer, Error, MapAccess, Visitor};
+use serde::de::{Deserializer, Error, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
 
 /// 서명자와 검증자의 값이 일치하는 정수 범위의 끝(RFC 8259 6절).
 pub const MAX_SAFE_INT: i64 = (1 << 53) - 1;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
 pub enum ParamValue {
     Text(String),
     Int(i64),
+    List(Vec<String>),
 }
 
 impl<'de> Deserialize<'de> for ParamValue {
@@ -21,11 +23,11 @@ impl<'de> Deserialize<'de> for ParamValue {
         struct V;
 
         // visit_f64가 없으므로 소수, 지수 표기, -0은 타입 오류다.
-        impl Visitor<'_> for V {
+        impl<'de> Visitor<'de> for V {
             type Value = ParamValue;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("문자열 또는 i64 정수")
+                f.write_str("문자열, i64 정수, 문자열 배열")
             }
 
             fn visit_str<E: Error>(self, v: &str) -> Result<ParamValue, E> {
@@ -40,6 +42,15 @@ impl<'de> Deserialize<'de> for ParamValue {
                 i64::try_from(v)
                     .map(ParamValue::Int)
                     .map_err(|_| E::custom("i64 밖의 정수"))
+            }
+
+            // 요소는 문자열로만 읽는다. 숫자, null, 배열, 객체는 타입 오류다.
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ParamValue, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element::<String>()? {
+                    items.push(item);
+                }
+                Ok(ParamValue::List(items))
             }
         }
 

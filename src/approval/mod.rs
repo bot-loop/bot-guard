@@ -3,6 +3,7 @@
 //! 서명은 정규화 JSON이 아니라 payload 바이트 그대로에 한다. 서명을 확인하기 전에는
 //! payload를 해석하지 않는다.
 
+mod card;
 mod envelope;
 mod error;
 mod fields;
@@ -12,9 +13,12 @@ mod params;
 use std::collections::BTreeMap;
 
 use ed25519_dalek::Signature;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::config::ApprovalConfig;
+pub use card::{
+    ActionDef, ActionDefs, CARD_DOMAIN, CARD_TEMPLATE, DefError, ParamDef, card_canonical,
+};
 pub(crate) use envelope::decode_key_bytes;
 pub use error::ApprovalError;
 use json::ObjectOnly;
@@ -26,7 +30,7 @@ pub const MAX_ENVELOPE_BYTES: usize = 16 * 1024;
 /// 첨부 하나의 형식 상한. 파라미터별 상한은 액션 유형 정의가 더 좁게 둔다.
 pub const MAX_ATTACHMENT_BYTES: i64 = 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Attachment {
     pub name: String,
@@ -57,6 +61,8 @@ pub struct Approval {
     pub params: BTreeMap<String, ParamValue>,
     #[serde(deserialize_with = "attachment_objects")]
     pub attachments: Vec<Attachment>,
+    pub card_template: i64,
+    pub card_sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,6 +128,16 @@ pub fn verify(
             need: cfg.min_approvers,
         });
     }
+    // 12
+    let def = cfg
+        .actions
+        .get(&approval.action, &approval.action_type_version)
+        .ok_or_else(|| ApprovalError::UnknownActionType {
+            action: approval.action.clone(),
+            version: approval.action_type_version.clone(),
+        })?;
+    // 13
+    card::check(&approval, def)?;
     Ok(Verified {
         approval,
         key_id: env.key_id,

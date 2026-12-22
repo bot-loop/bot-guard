@@ -1,5 +1,5 @@
 use super::error::ApprovalError;
-use super::{Approval, MAX_ATTACHMENT_BYTES, MAX_SAFE_INT, ParamValue};
+use super::{Approval, CARD_TEMPLATE, MAX_ATTACHMENT_BYTES, MAX_SAFE_INT, ParamValue};
 
 const POLICY_PREFIX: &str = "policy:";
 /// 정책 승인을 받는 유일한 액션. 설정으로 늘리지 않는다.
@@ -9,16 +9,16 @@ fn bad(field: &'static str, reason: &'static str) -> ApprovalError {
     ApprovalError::InvalidField { field, reason }
 }
 
-fn has_control(s: &str) -> bool {
+pub(super) fn has_control(s: &str) -> bool {
     s.chars().any(char::is_control)
 }
 
-fn is_lower_hex(s: &str) -> bool {
+pub(super) fn is_lower_hex(s: &str) -> bool {
     s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// `action`과 `params` 키의 이름 규칙.
-fn valid_name(s: &str) -> bool {
+pub(super) fn valid_name(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty()
         && b.len() <= 64
@@ -88,6 +88,12 @@ pub(super) fn check(a: &Approval, max_ttl_secs: i64) -> Result<(), ApprovalError
     }
     check_params(a)?;
     check_attachments(a)?;
+    if a.card_template != CARD_TEMPLATE {
+        return Err(bad("card_template", "unsupported"));
+    }
+    if a.card_sha256.len() != 64 || !is_lower_hex(&a.card_sha256) {
+        return Err(bad("card_sha256", "format"));
+    }
     check_policy(a)
 }
 
@@ -104,7 +110,23 @@ fn check_params(a: &Approval) -> Result<(), ApprovalError> {
             ParamValue::Int(n) if !(-MAX_SAFE_INT..=MAX_SAFE_INT).contains(n) => {
                 return Err(bad("params", "int_range"));
             }
+            ParamValue::List(items) => check_list(items)?,
             _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn check_list(items: &[String]) -> Result<(), ApprovalError> {
+    if !(1..=32).contains(&items.len()) {
+        return Err(bad("params", "list_count"));
+    }
+    for (i, item) in items.iter().enumerate() {
+        if item.is_empty() || item.len() > 1024 || has_control(item) {
+            return Err(bad("params", "list_item"));
+        }
+        if items[..i].contains(item) {
+            return Err(bad("params", "list_duplicate"));
         }
     }
     Ok(())

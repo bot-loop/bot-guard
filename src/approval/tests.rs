@@ -3,6 +3,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use ed25519_dalek::{Signer, SigningKey};
+use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::config::GuardConfig;
@@ -37,13 +38,79 @@ fn cfg_with(min: usize) -> ApprovalConfig {
         "[approval]\nmin_approvers = {min}\nmax_ttl_secs = 86400\nclock_skew_secs = 60\n\n\
          [[approval.keys]]\nid = \"{KEY_ID}\"\npublic_key = \"{pk}\"\n"
     );
-    GuardConfig::from_toml_str(&toml).unwrap().approval
+    let mut cfg = GuardConfig::from_toml_str(&toml).unwrap().approval;
+    cfg.actions = ActionDefs::new(vec![test_def("create_issue", &[])]).unwrap();
+    cfg
+}
+
+fn test_def(action: &str, params: &[&str]) -> ActionDef {
+    ActionDef {
+        action: action.into(),
+        version: VERSION.into(),
+        description: "시험 정의".into(),
+        risk: "medium".into(),
+        revert_kind: "action".into(),
+        revert_action: "undo".into(),
+        params: params
+            .iter()
+            .map(|name| ParamDef {
+                name: (*name).into(),
+                kind: "string".into(),
+            })
+            .collect(),
+    }
+}
+
+/// payload의 액션, 버전, 파라미터 이름에 맞춘 정의.
+fn def_for(a: &Approval) -> ActionDef {
+    let names: Vec<&str> = a.params.keys().map(String::as_str).collect();
+    ActionDef {
+        version: a.action_type_version.clone(),
+        ..test_def(&a.action, &names)
+    }
+}
+
+fn parsed(payload: &str) -> Option<Approval> {
+    json::parse(payload.as_bytes()).ok()
+}
+
+/// `card_sha256` 값을 이 정의로 만든 카드의 해시로 바꾼다.
+fn seal_with(payload: &str, def: &ActionDef) -> String {
+    let a = parsed(payload).unwrap();
+    let mut h = Sha256::new();
+    h.update(CARD_DOMAIN);
+    h.update(card_canonical(&a, def).unwrap());
+    let hash: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    payload.replace(&a.card_sha256, &hash)
+}
+
+/// 기본 payload의 해시를 그대로 둔 채 내용을 바꾼 경우에만 카드 해시를 다시 채운다.
+/// 시험이 직접 넣은 `card_sha256` 값과 해석에 실패하는 payload는 건드리지 않는다.
+fn reseal(payload: &str) -> String {
+    let base = parsed(&payload_json()).unwrap().card_sha256;
+    match parsed(payload) {
+        Some(a) if a.card_sha256 == base && ActionDefs::new(vec![def_for(&a)]).is_ok() => {
+            seal_with(payload, &def_for(&a))
+        }
+        _ => payload.to_string(),
+    }
+}
+
+/// payload에 맞는 정의를 담은 설정. 정의를 만들 수 없는 payload는 8단계에서 거부된다.
+fn cfg_for(payload: &str, min: usize) -> ApprovalConfig {
+    let mut cfg = cfg_with(min);
+    if let Some(defs) = parsed(payload).and_then(|a| ActionDefs::new(vec![def_for(&a)]).ok()) {
+        cfg.actions = defs;
+    }
+    cfg
 }
 
 fn payload_json() -> String {
-    format!(
-        r#"{{"proposal_id":"p-1","action":"create_issue","target":"bot-loop/bot-guard","reason":"test","bound_sha":"","approvers":["alice"],"approved_at":{APPROVED_AT},"expires_at":{EXPIRES_AT},"nonce":"00112233445566778899aabbccddeeff","traceparent":"","action_type_version":"{VERSION}","params":{{}},"attachments":[]}}"#
-    )
+    let zero = "0".repeat(64);
+    let raw = format!(
+        r#"{{"proposal_id":"p-1","action":"create_issue","target":"bot-loop/bot-guard","reason":"test","bound_sha":"","approvers":["alice"],"approved_at":{APPROVED_AT},"expires_at":{EXPIRES_AT},"nonce":"00112233445566778899aabbccddeeff","traceparent":"","action_type_version":"{VERSION}","params":{{}},"attachments":[],"card_template":1,"card_sha256":"{zero}"}}"#
+    );
+    seal_with(&raw, &test_def("create_issue", &[]))
 }
 
 fn envelope_json(v: u64, key_id: &str, payload: &[u8], sig: &[u8]) -> String {
@@ -75,7 +142,8 @@ fn run(env: &[u8]) -> Result<Verified, ApprovalError> {
 }
 
 fn run_payload(payload: &str) -> Result<Verified, ApprovalError> {
-    run(&sign(payload.as_bytes()))
+    let payload = reseal(payload);
+    verify(&sign(payload.as_bytes()), &cfg_for(&payload, 1), NOW)
 }
 
 fn field_err(payload: &str, field: &'static str, reason: &'static str) {
@@ -501,6 +569,14 @@ fn 오류_코드() {
             ApprovalError::TooFewApprovers { got: 1, need: 2 },
             "too_few_approvers",
         ),
+        (
+            ApprovalError::UnknownActionType {
+                action: String::new(),
+                version: String::new(),
+            },
+            "unknown_action_type",
+        ),
+        (ApprovalError::CardMismatch, "card_mismatch"),
     ];
     for (err, code) in cases {
         assert_eq!(err.code(), code);
@@ -567,7 +643,8 @@ fn 봉투_배열_거부() {
 #[test]
 fn payload_배열_거부() {
     malformed_payload(&format!(
-        r#"["p-1","create_issue","t","","",["alice"],{APPROVED_AT},{EXPIRES_AT},"00112233445566778899aabbccddeeff","","{VERSION}",{{}},[]]"#
+        r#"["p-1","create_issue","t","","",["alice"],{APPROVED_AT},{EXPIRES_AT},"00112233445566778899aabbccddeeff","","{VERSION}",{{}},[],1,"{}"]"#,
+        "0".repeat(64)
     ));
 }
 
@@ -592,10 +669,10 @@ fn 첨부_필드_누락과_중복_키() {
 }
 
 #[test]
-fn payload_13개_필드_하나씩_누락() {
+fn payload_15개_필드_하나씩_누락() {
     let full: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(&payload_json()).unwrap();
-    assert_eq!(full.len(), 13);
+    assert_eq!(full.len(), 15);
     for field in full.keys() {
         let mut p = full.clone();
         p.remove(field);
@@ -635,7 +712,12 @@ fn params_값_종류() {
     let v = run_payload(&with_params(r#"{"title":"t","count":-3}"#)).unwrap();
     assert_eq!(v.approval.params["title"], ParamValue::Text("t".into()));
     assert_eq!(v.approval.params["count"], ParamValue::Int(-3));
-    for bad in ["null", "true", r#"["a"]"#, r#"{"b":1}"#] {
+    let v = run_payload(&with_params(r#"{"labels":["b","a"]}"#)).unwrap();
+    assert_eq!(
+        v.approval.params["labels"],
+        ParamValue::List(vec!["b".into(), "a".into()])
+    );
+    for bad in ["null", "true", r#"{"b":1}"#] {
         malformed_payload(&with_params(&format!(r#"{{"a":{bad}}}"#)));
     }
     for bad in ["null", "[]", r#""a""#] {
@@ -772,4 +854,283 @@ fn 정책_승인_금지_액션() {
         "approvers",
         "policy",
     );
+}
+
+/// 카드에 들어가는 값이 모두 있는 payload와 그 정의.
+fn card_case() -> (String, ActionDef) {
+    let def = test_def("create_issue", &["title", "labels"]);
+    let payload = with_attachments(&format!("[{}]", attachment("body.md", SHA256, 3)))
+        .replace(
+            r#""params":{}"#,
+            r#""params":{"title":"t","labels":["p1","bug"]}"#,
+        )
+        .replace(
+            r#""bound_sha":"""#,
+            &format!(r#""bound_sha":"{}""#, "a".repeat(40)),
+        );
+    (seal_with(&payload, &def), def)
+}
+
+fn run_def(payload: &str, def: &ActionDef) -> Result<Verified, ApprovalError> {
+    let mut cfg = cfg_with(1);
+    cfg.actions = ActionDefs::new(vec![def.clone()]).unwrap();
+    verify(&sign(payload.as_bytes()), &cfg, NOW)
+}
+
+/// 서명은 다시 하고 카드 해시는 그대로 둔 채 값 하나를 바꾼다.
+fn changed(payload: &str, old: &str, new: &str) -> String {
+    let out = payload.replacen(old, new, 1);
+    assert_ne!(out, payload, "{old}");
+    out
+}
+
+#[test]
+fn 카드_해시_불일치_거부() {
+    let (payload, def) = card_case();
+    assert!(run_def(&payload, &def).is_ok());
+    let other_sha256 = SHA256.replacen("0123", "9999", 1);
+    for (old, new) in [
+        (r#""title":"t""#, r#""title":"u""#),
+        (r#"["p1","bug"]"#, r#"["bug","p1"]"#),
+        ("bot-loop/bot-guard", "bot-loop/ontology"),
+        (&"a".repeat(40), &"b".repeat(40)),
+        (SHA256, &other_sha256),
+        (r#""reason":"test""#, r#""reason":"other""#),
+    ] {
+        assert_eq!(
+            run_def(&changed(&payload, old, new), &def),
+            Err(ApprovalError::CardMismatch),
+            "{old} -> {new}"
+        );
+    }
+}
+
+#[test]
+fn 정책_승인도_카드_대조() {
+    let def = test_def("post_review_comment", &[]);
+    let payload = policy_payload(
+        "post_review_comment",
+        &format!(r#"["policy:post_review_comment@{VERSION}"]"#),
+    )
+    .replace(
+        r#""bound_sha":"""#,
+        &format!(r#""bound_sha":"{}""#, "a".repeat(40)),
+    )
+    .replace(
+        r#""attachments":[]"#,
+        &format!(
+            r#""attachments":[{}]"#,
+            attachment("comments.json", SHA256, 2)
+        ),
+    );
+    let payload = seal_with(&payload, &def);
+    assert!(run_def(&payload, &def).is_ok());
+    for (old, new) in [
+        ("a".repeat(40), "f".repeat(40)),
+        (SHA256.to_string(), SHA256.replacen("0123", "9999", 1)),
+    ] {
+        assert_eq!(
+            run_def(&changed(&payload, &old, &new), &def),
+            Err(ApprovalError::CardMismatch),
+            "{old} -> {new}"
+        );
+    }
+}
+
+#[test]
+fn 정의에_없는_파라미터_거부() {
+    // 해시는 파라미터가 없는 카드의 것이다. 모르는 파라미터를 빼고 만들면 일치해 버린다.
+    let payload = changed(
+        &payload_json(),
+        r#""params":{}"#,
+        r#""params":{"force":"yes"}"#,
+    );
+    let def = test_def("create_issue", &[]);
+    assert_eq!(card_canonical(&parsed(&payload).unwrap(), &def), None);
+    assert_eq!(run_def(&payload, &def), Err(ApprovalError::CardMismatch));
+}
+
+#[test]
+fn 정의가_다르면_카드_불일치() {
+    let (payload, def) = card_case();
+    let mut variants = vec![def.clone(); 6];
+    variants[0].description = "다른 설명".into();
+    variants[1].risk = "low".into();
+    variants[2].revert_kind = "action_and_expiry".into();
+    variants[3].revert_action = "other".into();
+    variants[4].params.swap(0, 1);
+    variants[5].params[0].kind = "markdown".into();
+    for other in variants {
+        assert_eq!(
+            run_def(&payload, &other),
+            Err(ApprovalError::CardMismatch),
+            "{other:?}"
+        );
+    }
+}
+
+#[test]
+fn 모르는_정의_버전_거부() {
+    let unknown = Err(ApprovalError::UnknownActionType {
+        action: "create_issue".into(),
+        version: VERSION.into(),
+    });
+    let env = sign(payload_json().as_bytes());
+    let mut cfg = cfg_with(1);
+    cfg.actions = ActionDefs::default();
+    assert_eq!(verify(&env, &cfg, NOW), unknown);
+    let mut other = test_def("create_issue", &[]);
+    other.version = "fedcba9876543210".into();
+    assert_eq!(run_def(&payload_json(), &other), unknown);
+}
+
+#[test]
+fn 액션_정의_규칙() {
+    let base = test_def("create_issue", &["a"]);
+    let check = |edit: &dyn Fn(&mut ActionDef)| {
+        let mut d = base.clone();
+        edit(&mut d);
+        ActionDefs::new(vec![d]).map(|_| ()).map_err(|e| e.field)
+    };
+    let params = |n: usize| -> Vec<ParamDef> {
+        (0..n)
+            .map(|i| ParamDef {
+                name: format!("p{i}"),
+                kind: "string".into(),
+            })
+            .collect()
+    };
+
+    assert_eq!(check(&|_| {}), Ok(()));
+    assert_eq!(check(&|d| d.action = "a".repeat(64)), Ok(()));
+    assert_eq!(check(&|d| d.action = "a".repeat(65)), Err("action"));
+    for bad in ["0123456789abcde", "0123456789abcdef0", "0123456789ABCDEF"] {
+        assert_eq!(check(&|d| d.version = bad.into()), Err("version"));
+    }
+    assert_eq!(check(&|d| d.description = "a".repeat(512)), Ok(()));
+    for bad in [String::new(), "a".repeat(513), "a\nb".into()] {
+        assert_eq!(check(&|d| d.description = bad.clone()), Err("description"));
+    }
+    for risk in ["low", "medium", "high"] {
+        assert_eq!(check(&|d| d.risk = risk.into()), Ok(()));
+    }
+    assert_eq!(check(&|d| d.risk = "critical".into()), Err("risk"));
+    for (kind, action, want) in [
+        ("action", "undo", Ok(())),
+        ("action_and_expiry", "undo", Ok(())),
+        ("none", "", Ok(())),
+        ("expiry", "", Ok(())),
+        ("manual", "", Err("revert_kind")),
+        ("action", "", Err("revert_action")),
+        ("action_and_expiry", "Undo", Err("revert_action")),
+        ("none", "undo", Err("revert_action")),
+        ("expiry", "undo", Err("revert_action")),
+    ] {
+        assert_eq!(
+            check(&|d| {
+                d.revert_kind = kind.into();
+                d.revert_action = action.into();
+            }),
+            want,
+            "{kind} {action}"
+        );
+    }
+    assert_eq!(check(&|d| d.params = params(32)), Ok(()));
+    assert_eq!(check(&|d| d.params = params(33)), Err("params"));
+    assert_eq!(check(&|d| d.params[0].name = "A".into()), Err("params"));
+    assert_eq!(check(&|d| d.params[0].kind = String::new()), Err("params"));
+    assert_eq!(
+        check(&|d| d.params.push(d.params[0].clone())),
+        Err("params")
+    );
+
+    let mut other = base.clone();
+    other.version = "fedcba9876543210".into();
+    let defs = ActionDefs::new(vec![base.clone(), other]).unwrap();
+    assert_eq!(defs.get("create_issue", VERSION), Some(&base));
+    let err = ActionDefs::new(vec![base.clone(), base]).unwrap_err();
+    assert_eq!(
+        (err.action.as_str(), err.field),
+        ("create_issue", "duplicate")
+    );
+    assert!(!err.to_string().is_empty());
+}
+
+#[test]
+fn params_배열_규칙() {
+    let list = |items: &[String]| {
+        with_params(&format!(
+            r#"{{"l":{}}}"#,
+            serde_json::to_string(items).unwrap()
+        ))
+    };
+    let numbered = |n: usize| -> Vec<String> { (0..n).map(|i| format!("v{i}")).collect() };
+    for ok in [numbered(1), numbered(32), vec!["a".repeat(1024)]] {
+        let v = run_payload(&list(&ok)).unwrap();
+        assert_eq!(v.approval.params["l"], ParamValue::List(ok));
+    }
+    for n in [0, 33] {
+        field_err(&list(&numbered(n)), "params", "list_count");
+    }
+    for bad in ["", &"a".repeat(1025), "p1\nbug", "\u{7f}"] {
+        field_err(&list(&["p1".into(), bad.into()]), "params", "list_item");
+    }
+    field_err(
+        &list(&["p1".into(), "p1".into()]),
+        "params",
+        "list_duplicate",
+    );
+    for bad in [r#"["p1",1]"#, r#"["p1",null]"#, r#"["p1",["bug"]]"#, "[{}]"] {
+        malformed_payload(&with_params(&format!(r#"{{"l":{bad}}}"#)));
+    }
+}
+
+#[test]
+fn 카드_필드_형식() {
+    for n in [0, 2] {
+        let p = changed(
+            &payload_json(),
+            r#""card_template":1"#,
+            &format!(r#""card_template":{n}"#),
+        );
+        field_err(&p, "card_template", "unsupported");
+    }
+    malformed_payload(&changed(
+        &payload_json(),
+        r#""card_template":1"#,
+        r#""card_template":"1""#,
+    ));
+    let hash = parsed(&payload_json()).unwrap().card_sha256;
+    for bad in [
+        hash[1..].to_string(),
+        format!("{hash}0"),
+        hash.to_uppercase(),
+        String::new(),
+    ] {
+        field_err(
+            &changed(&payload_json(), &hash, &bad),
+            "card_sha256",
+            "format",
+        );
+    }
+}
+
+#[test]
+fn reason은_동작_영역을_바꾸지_않는다() {
+    let (payload, def) = card_case();
+    let card =
+        |p: &str| String::from_utf8(card_canonical(&parsed(p).unwrap(), &def).unwrap()).unwrap();
+    let action_part = |c: &str| {
+        let start = c.find(r#""action":"#).unwrap();
+        let end = c.find(r#","untrusted":"#).unwrap();
+        c[start..end].to_string()
+    };
+    let a = card(&payload);
+    let b = card(&changed(
+        &payload,
+        r#""reason":"test""#,
+        r#""reason":"\"},\"action\":{""#,
+    ));
+    assert_ne!(a, b);
+    assert_eq!(action_part(&a), action_part(&b));
 }

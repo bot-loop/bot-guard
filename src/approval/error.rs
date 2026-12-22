@@ -28,6 +28,11 @@ pub enum ApprovalError {
         got: usize,
         need: usize,
     },
+    UnknownActionType {
+        action: String,
+        version: String,
+    },
+    CardMismatch,
 }
 
 impl ApprovalError {
@@ -45,6 +50,8 @@ impl ApprovalError {
             Self::NotYetValid { .. } => "not_yet_valid",
             Self::Expired { .. } => "expired",
             Self::TooFewApprovers { .. } => "too_few_approvers",
+            Self::UnknownActionType { .. } => "unknown_action_type",
+            Self::CardMismatch => "card_mismatch",
         }
     }
 }
@@ -76,6 +83,10 @@ impl fmt::Display for ApprovalError {
             Self::TooFewApprovers { got, need } => {
                 write!(f, "승인자가 부족합니다({got}명, 필요 {need}명)")
             }
+            Self::UnknownActionType { action, version } => {
+                write!(f, "고정한 액션 정의가 없습니다({action}@{version})")
+            }
+            Self::CardMismatch => write!(f, "승인자가 본 카드와 승인 내용이 다릅니다"),
         }
     }
 }
