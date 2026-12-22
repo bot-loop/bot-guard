@@ -1,0 +1,346 @@
+//! `@anthropic-ai/sandbox-runtime`(srt)을 감싸는 백엔드.
+//! srt는 설정의 모르는 필드를 경고 없이 무시하므로 시험한 버전만 받는다.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use super::policy::{Resolved, system_read_paths};
+use super::{Backend, Launch, Refusal, RunDirs};
+
+/// 보안 하한. 내리지 않는다.
+pub const MIN_VERSION: [u64; 3] = [0, 0, 84];
+/// 탈출 시험과 런처 확인을 통과한 마지막 버전.
+pub const MAX_VERSION: [u64; 3] = [0, 0, 84];
+
+const PACKAGE_NAME: &str = "@anthropic-ai/sandbox-runtime";
+
+/// 루프백, 링크 로컬, 메타데이터 주소는 srt가 기본으로 막는다.
+const DENIED_ADDRESSES: &[&str] = &[
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+    "fc00::/7",
+];
+
+pub(super) struct Srt {
+    package_dir: PathBuf,
+    node: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct PackageJson {
+    name: String,
+    version: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Settings {
+    network: Network,
+    filesystem: Filesystem,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Network {
+    allowed_domains: Vec<String>,
+    denied_domains: Vec<String>,
+    strict_allowlist: bool,
+    denied_resolved_addresses: &'static [&'static str],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Filesystem {
+    deny_read: Vec<Literal>,
+    allow_read: Vec<Literal>,
+    allow_write: Vec<Literal>,
+    deny_write: Vec<Literal>,
+}
+
+/// 문자열로 쓰면 `*`나 `[`가 패턴이 되므로 늘 글자 그대로의 경로로 적는다.
+#[derive(Serialize)]
+struct Literal {
+    path: PathBuf,
+    literal: bool,
+}
+
+fn literal(path: impl Into<PathBuf>) -> Literal {
+    Literal {
+        path: path.into(),
+        literal: true,
+    }
+}
+
+fn parse_version(text: &str) -> Option<[u64; 3]> {
+    let mut parts = text.split('.');
+    let mut version = [0; 3];
+    for slot in &mut version {
+        let part = parts.next()?;
+        let digits = part.bytes().all(|b| b.is_ascii_digit());
+        if !digits || (part.len() > 1 && part.starts_with('0')) {
+            return None;
+        }
+        *slot = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some(version)
+}
+
+fn check_version(text: &str) -> Result<(), Refusal> {
+    let version = parse_version(text).ok_or_else(|| {
+        Refusal::new(
+            "backend_version",
+            format!("srt 버전 형식이 아닙니다: {text}"),
+        )
+    })?;
+    if version < MIN_VERSION {
+        return Err(Refusal::new(
+            "backend_too_old",
+            format!("srt {text}은 하한보다 낮습니다"),
+        ));
+    }
+    if version > MAX_VERSION {
+        return Err(Refusal::new(
+            "backend_untested",
+            format!("srt {text}은 시험하지 않은 버전입니다"),
+        ));
+    }
+    Ok(())
+}
+
+impl Srt {
+    pub(super) fn new(policy: &Resolved) -> Srt {
+        Srt {
+            package_dir: policy.package_dir.clone(),
+            node: policy.node.clone(),
+        }
+    }
+
+    fn cli(&self) -> PathBuf {
+        self.package_dir.join("dist/cli.js")
+    }
+}
+
+impl Backend for Srt {
+    fn check(&self) -> Result<(), Refusal> {
+        let missing = |why: String| Refusal::new("backend_missing", why);
+        let bytes = std::fs::read(self.package_dir.join("package.json"))
+            .map_err(|e| missing(format!("package.json: {e}")))?;
+        let package: PackageJson =
+            serde_json::from_slice(&bytes).map_err(|e| missing(format!("package.json: {e}")))?;
+        if package.name != PACKAGE_NAME {
+            return Err(missing(format!("srt 패키지가 아닙니다: {}", package.name)));
+        }
+        if !self.cli().is_file() {
+            return Err(missing("dist/cli.js가 없습니다".into()));
+        }
+        check_version(&package.version)
+    }
+
+    fn settings(&self, policy: &Resolved, dirs: &RunDirs) -> Result<Vec<u8>, Refusal> {
+        let allow_read = system_read_paths()
+            .map(literal)
+            .chain(policy.read.iter().chain(&policy.write).map(literal))
+            .chain([
+                literal(self.package_dir.join("vendor")),
+                literal(&dirs.tmp),
+                literal(&dirs.srt),
+            ])
+            .collect();
+        // 설정에 없어도 쓸 수 있는 경로를 닫는다. 정책이 쓰기를 허용한 곳은 뺀다
+        let deny_write = [
+            PathBuf::from("/tmp/claude"),
+            PathBuf::from("/private/tmp/claude"),
+            policy.home.join(".npm/_logs"),
+            policy.home.join(".claude/debug"),
+        ]
+        .into_iter()
+        .filter(|p| {
+            let real = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            !policy.write.iter().any(|w| real.starts_with(w))
+        })
+        .map(literal)
+        .collect();
+        let settings = Settings {
+            network: Network {
+                allowed_domains: policy
+                    .domains
+                    .iter()
+                    .map(|(host, port)| format!("{host}:{port}"))
+                    .collect(),
+                denied_domains: Vec::new(),
+                strict_allowlist: true,
+                denied_resolved_addresses: DENIED_ADDRESSES,
+            },
+            filesystem: Filesystem {
+                deny_read: vec![literal(Path::new("/"))],
+                allow_read,
+                allow_write: policy
+                    .write
+                    .iter()
+                    .map(literal)
+                    .chain([literal(&dirs.tmp)])
+                    .collect(),
+                deny_write,
+            },
+        };
+        serde_json::to_vec(&settings)
+            .map_err(|e| Refusal::new("launch_io", format!("설정 파일 변환: {e}")))
+    }
+
+    /// 명령은 늘 `-c`로 넘긴다. 인자로 넘기면 `proxy` 같은 이름이 srt의 하위 명령이 된다.
+    fn launch(&self, dirs: &RunDirs, script: &str) -> Launch {
+        Launch {
+            program: self.node.clone(),
+            args: vec![
+                self.cli().into(),
+                "-s".into(),
+                dirs.settings.clone().into(),
+                "-c".into(),
+                script.into(),
+            ],
+            env: vec![
+                ("TMPDIR", dirs.srt.clone().into()),
+                ("CLAUDE_CODE_TMPDIR", dirs.tmp.clone().into()),
+            ],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::sandbox::policy::BackendKind;
+
+    fn resolved(domains: &[(&str, u16)], write: &[&str]) -> Resolved {
+        Resolved {
+            read: vec!["/r".into()],
+            write: write.iter().map(PathBuf::from).collect(),
+            domains: domains.iter().map(|(h, p)| ((*h).to_owned(), *p)).collect(),
+            path: Vec::new(),
+            env: Vec::new(),
+            kind: BackendKind::Srt,
+            package_dir: "/pkg".into(),
+            node: "/node".into(),
+            home: "/home/agent".into(),
+        }
+    }
+
+    fn settings(policy: &Resolved) -> Value {
+        let dirs = RunDirs {
+            root: "/run".into(),
+            tmp: "/run/tmp".into(),
+            srt: "/run/srt".into(),
+            settings: "/run/settings.json".into(),
+            canary: "/run/canary".into(),
+        };
+        serde_json::from_slice(&Srt::new(policy).settings(policy, &dirs).unwrap()).unwrap()
+    }
+
+    fn paths(items: &[&str]) -> Vec<Value> {
+        items
+            .iter()
+            .map(|p| json!({"path": p, "literal": true}))
+            .collect()
+    }
+
+    #[test]
+    fn settings_match_policy() {
+        let system: Vec<&str> = system_read_paths().collect();
+        assert!(system.contains(&"/usr"));
+        let allow_read = [
+            system.as_slice(),
+            &["/r", "/w/*[1]", "/pkg/vendor", "/run/tmp", "/run/srt"],
+        ]
+        .concat();
+        assert_eq!(
+            settings(&resolved(&[("a.com", 443), ("b.com", 80)], &["/w/*[1]"])),
+            json!({
+                "network": {
+                    "allowedDomains": ["a.com:443", "b.com:80"],
+                    "deniedDomains": [],
+                    "strictAllowlist": true,
+                    "deniedResolvedAddresses": [
+                        "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7"
+                    ],
+                },
+                "filesystem": {
+                    "denyRead": paths(&["/"]),
+                    "allowRead": paths(&allow_read),
+                    "allowWrite": paths(&["/w/*[1]", "/run/tmp"]),
+                    "denyWrite": paths(&[
+                        "/tmp/claude",
+                        "/private/tmp/claude",
+                        "/home/agent/.npm/_logs",
+                        "/home/agent/.claude/debug",
+                    ]),
+                },
+            })
+        );
+        let empty = settings(&resolved(&[], &[]));
+        assert_eq!(empty["network"]["allowedDomains"], json!([]));
+        assert_eq!(empty["network"]["strictAllowlist"], json!(true));
+        // 정책이 쓰기를 허용한 곳과 그 아래는 denyWrite에서 뺀다
+        let granted = settings(&resolved(&[], &["/home/agent/.npm"]));
+        let denied = granted["filesystem"]["denyWrite"].to_string();
+        assert!(!denied.contains(".npm/_logs"), "{denied}");
+        assert!(denied.contains(".claude/debug"), "{denied}");
+    }
+
+    #[test]
+    fn version_order() {
+        let code = |v: &str| check_version(v).map_err(|r| r.code);
+        assert_eq!(code("0.0.84"), Ok(()));
+        for old in ["0.0.9", "0.0.83"] {
+            assert_eq!(code(old), Err("backend_too_old"), "{old}");
+        }
+        for new in ["0.0.85", "0.0.100", "0.1.0", "1.0.0"] {
+            assert_eq!(code(new), Err("backend_untested"), "{new}");
+        }
+        for bad in [
+            "0.0.84-beta.1",
+            "0.0",
+            "0.0.84.1",
+            "v0.0.84",
+            "0.0.084",
+            "0.0.+84",
+            "0..84",
+            "",
+        ] {
+            assert_eq!(code(bad), Err("backend_version"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn workflow_pins_max_version() {
+        let workflow = include_str!("../../.github/workflows/sandbox-escape.yml");
+        let pinned = workflow
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("SRT_VERSION: "))
+            .unwrap();
+        assert_eq!(parse_version(pinned), Some(MAX_VERSION));
+    }
+
+    #[test]
+    fn quote_round_trips() {
+        let words = [
+            "a b", "it's", "'", "''", "$HOME", "`id`", "!", "a\nb", "", "한글", "a\\b", "; exit 1",
+        ];
+        let quoted: Vec<String> = words
+            .iter()
+            .map(|w| crate::sandbox::launch::quote(w))
+            .collect();
+        let output = std::process::Command::new("/bin/bash")
+            .arg("-c")
+            .arg(format!("printf '%s\\0' {}", quoted.join(" ")))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let expected: String = words.iter().map(|w| format!("{w}\0")).collect();
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    }
+}

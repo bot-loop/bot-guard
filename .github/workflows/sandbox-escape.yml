@@ -4,6 +4,10 @@ on:
     paths:
       - scripts/sandbox-escape.sh
       - .github/workflows/sandbox-escape.yml
+      - scripts/sandbox-launcher.sh
+      - src/sandbox/**
+      - src/main.rs
+      - Cargo.lock
   workflow_dispatch:
 permissions:
   contents: read
@@ -43,3 +47,19 @@ jobs:
           test "$got" = "$SRT_INTEGRITY"
       - name: 탈출 시나리오
         run: SRT_BIN="$HOME/.cache/botloop/srt/node_modules/.bin/srt" scripts/sandbox-escape.sh
+      - uses: dtolnay/rust-toolchain@stable
+      - name: 런처 빌드
+        run: cargo build --locked
+      - name: 런처 시나리오
+        shell: bash
+        run: |
+          # GitHub 러너가 물려주는 디스크립터를 닫는다. 남아 있으면 런처가 Linux에서 거부한다(255는 bash가 쓰는 번호)
+          if [ -d "/proc/$$/fd" ]; then
+            for f in /proc/$$/fd/*; do
+              n=${f##*/}
+              if [ "$n" -gt 2 ] && [ "$n" -ne 255 ]; then eval "exec $n>&-"; fi
+            done
+          fi
+          SRT_PKG="$HOME/.cache/botloop/srt/node_modules/@anthropic-ai/sandbox-runtime" \
+            NODE_BIN="$(node -p 'fs.realpathSync(process.execPath)')" \
+            BOT_GUARD="$PWD/target/debug/bot-guard" scripts/sandbox-launcher.sh

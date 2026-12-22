@@ -1,0 +1,1003 @@
+//! 정책 파일 해석, 값 규칙, 호스트 검사. 기본값을 두지 않고 하나라도 어긋나면 거부한다.
+
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use super::Refusal;
+
+pub const MAX_POLICY_BYTES: usize = 65536;
+
+/// 정책과 관계없이 읽기를 허용하는 경로. 넓히는 변경은 샌드박스 기본값을 느슨하게 하는 변경이다.
+#[cfg(target_os = "linux")]
+const SYSTEM_READ_PATHS: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"];
+#[cfg(target_os = "macos")]
+const SYSTEM_READ_PATHS: &[&str] = &[
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/System",
+    "/etc",
+    "/private/etc/ssl",
+    "/private/var/select",
+    "/dev/null",
+    "/dev/zero",
+    "/dev/random",
+    "/dev/urandom",
+    "/dev/fd",
+    "/dev/stdin",
+    "/dev/stdout",
+    "/dev/stderr",
+    "/dev/tty",
+];
+
+/// 홈 디렉터리 기준 자격 증명 경로. 읽기·쓰기 허용 목록에 넣지 못한다.
+const CREDENTIAL_PATHS: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".azure",
+    ".gnupg",
+    ".kube",
+    ".docker",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
+    ".config/gh",
+    ".config/gcloud",
+    ".config/git/credentials",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    "Library/Keychains",
+];
+
+/// 샌드박스 밖의 srt와 bash가 먼저 읽는 환경 변수. 대문자로 바꿔 비교한다.
+const RESERVED_ENV_NAMES: &[&str] = &[
+    "PATH",
+    "TMPDIR",
+    "ENV",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "IFS",
+    "PS4",
+    "CDPATH",
+    "CLAUDE_CODE_TMPDIR",
+    "CLAUDE_TMPDIR",
+    "JAVA_TOOL_OPTIONS",
+    "SANDBOX_RUNTIME",
+];
+const RESERVED_ENV_PREFIXES: &[&str] = &[
+    "NODE_",
+    "LD_",
+    "DYLD_",
+    "BASH_",
+    "SRT_",
+    "GIT_CONFIG",
+    "GIT_SSH",
+];
+const RESERVED_ENV_SUFFIX: &str = "_PROXY";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPolicy {
+    version: i64,
+    filesystem: RawFilesystem,
+    network: RawNetwork,
+    env: RawEnv,
+    backend: RawBackend,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFilesystem {
+    read: Vec<String>,
+    write: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawNetwork {
+    domains: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEnv {
+    path: Vec<String>,
+    pass: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBackend {
+    kind: BackendKind,
+    package_dir: String,
+    node: String,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+pub enum BackendKind {
+    #[serde(rename = "srt")]
+    Srt,
+}
+
+/// 값 규칙까지 통과한 정책.
+#[derive(Debug)]
+pub struct Policy {
+    read: Vec<String>,
+    write: Vec<String>,
+    domains: Vec<(String, u16)>,
+    path: Vec<String>,
+    pass: Vec<String>,
+    kind: BackendKind,
+    package_dir: String,
+    node: String,
+}
+
+/// 호스트 검사까지 통과한 정책. 경로는 모두 정규 경로다. `resolve`만 만들 수 있다.
+pub struct Resolved {
+    pub(super) read: Vec<PathBuf>,
+    pub(super) write: Vec<PathBuf>,
+    pub(super) domains: Vec<(String, u16)>,
+    pub(super) path: Vec<PathBuf>,
+    pub(super) env: Vec<(String, String)>,
+    pub(super) kind: BackendKind,
+    pub(super) package_dir: PathBuf,
+    pub(super) node: PathBuf,
+    pub(super) home: PathBuf,
+}
+
+impl std::fmt::Debug for Resolved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let env: Vec<(&str, &str)> = self
+            .env
+            .iter()
+            .map(|(name, _)| (name.as_str(), "<가림>"))
+            .collect();
+        f.debug_struct("Resolved")
+            .field("read", &self.read)
+            .field("write", &self.write)
+            .field("domains", &self.domains)
+            .field("path", &self.path)
+            .field("env", &env)
+            .field("kind", &self.kind)
+            .field("package_dir", &self.package_dir)
+            .field("node", &self.node)
+            .field("home", &self.home)
+            .finish()
+    }
+}
+
+/// 검사에 쓰는 호스트 상태. 테스트가 임시 디렉터리로 바꿔 넣는다.
+pub struct Host<'a> {
+    pub policy_file: &'a Path,
+    pub launcher: &'a Path,
+    pub cwd: &'a Path,
+    pub home: Option<&'a Path>,
+    pub env: &'a dyn Fn(&str) -> Option<OsString>,
+}
+
+/// 정책 파일을 읽는다. 일반 파일만 받고 상한보다 한 바이트까지만 읽는다.
+pub(super) fn read_file(path: &Path) -> Result<Vec<u8>, Refusal> {
+    let unreadable =
+        |why: String| Refusal::new("policy_unreadable", format!("{}: {why}", path.display()));
+    // FIFO는 여는 것만으로 멈추므로 열기 전에 종류를 본다
+    let meta = std::fs::metadata(path).map_err(|e| unreadable(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(unreadable("일반 파일이 아닙니다".into()));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_POLICY_BYTES as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|e| unreadable(e.to_string()))?;
+    Ok(bytes)
+}
+
+/// `toml`의 `Display`는 원문 줄을 함께 찍으므로 줄 번호와 메시지만 옮긴다.
+fn malformed(source: &str, error: &toml::de::Error) -> Refusal {
+    let line = error.span().map_or(0, |span| {
+        source.as_bytes()[..span.start.min(source.len())]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count()
+            + 1
+    });
+    Refusal::new("policy_malformed", format!("{line}행: {}", error.message()))
+}
+
+impl Policy {
+    pub fn parse(bytes: &[u8]) -> Result<Policy, Refusal> {
+        if bytes.len() > MAX_POLICY_BYTES {
+            return Err(Refusal::new(
+                "policy_too_large",
+                format!("{MAX_POLICY_BYTES}바이트를 넘습니다"),
+            ));
+        }
+        let source = std::str::from_utf8(bytes)
+            .map_err(|_| Refusal::new("policy_malformed", "UTF-8이 아닙니다"))?;
+        let raw: RawPolicy = toml::from_str(source).map_err(|e| malformed(source, &e))?;
+        // serde는 필드 순서대로 담은 배열도 구조체로 해석해 필드 이름 검사를 건너뛴다
+        let table: toml::Table = toml::from_str(source).map_err(|e| malformed(source, &e))?;
+        for name in ["filesystem", "network", "env", "backend"] {
+            if !table.get(name).is_some_and(toml::Value::is_table) {
+                return Err(Refusal::new(
+                    "policy_malformed",
+                    format!("{name}은 테이블이어야 합니다"),
+                ));
+            }
+        }
+        if raw.version != 1 {
+            return Err(Refusal::new("policy_version", "version은 1만 받습니다"));
+        }
+
+        check_paths("filesystem.read", &raw.filesystem.read)?;
+        check_paths("filesystem.write", &raw.filesystem.write)?;
+        check_paths("env.path", &raw.env.path)?;
+        check_path("backend.package_dir", &raw.backend.package_dir)?;
+        check_path("backend.node", &raw.backend.node)?;
+        let domains = parse_domains(&raw.network.domains)?;
+        check_env_names(&raw.env.pass)?;
+
+        Ok(Policy {
+            read: raw.filesystem.read,
+            write: raw.filesystem.write,
+            domains,
+            path: raw.env.path,
+            pass: raw.env.pass,
+            kind: raw.backend.kind,
+            package_dir: raw.backend.package_dir,
+            node: raw.backend.node,
+        })
+    }
+
+    pub fn resolve(self, host: &Host) -> Result<Resolved, Refusal> {
+        let read = canonical_all(&self.read)?;
+        let write = canonical_all(&self.write)?;
+        let path = canonical_all(&self.path)?;
+        let package_dir = canonical(&self.package_dir)?;
+        let node = canonical(&self.node)?;
+
+        if let Some(p) = write.iter().chain(&path).find(|p| !p.is_dir()) {
+            return Err(Refusal::new(
+                "path_missing",
+                format!("디렉터리가 아닙니다: {}", p.display()),
+            ));
+        }
+        // 정규 경로에 `:`가 있으면 PATH를 이을 때 검사하지 않은 항목이 생긴다
+        if let Some(p) = path
+            .iter()
+            .find(|p| p.as_os_str().as_encoded_bytes().contains(&b':'))
+        {
+            return Err(Refusal::new(
+                "policy_path",
+                format!("env.path에 `:`가 있습니다: {}", p.display()),
+            ));
+        }
+        if !node.is_file() {
+            return Err(Refusal::new("path_missing", "node가 일반 파일이 아닙니다"));
+        }
+
+        let system = system_paths();
+        let policy_file = std::fs::canonicalize(host.policy_file)
+            .map_err(|e| Refusal::new("policy_unreadable", e.to_string()))?;
+        let launcher = std::fs::canonicalize(host.launcher)
+            .map_err(|e| Refusal::new("launch_io", format!("실행 파일 경로: {e}")))?;
+        let protected: Vec<&Path> = [&policy_file, &launcher, &package_dir, &node]
+            .into_iter()
+            .chain(&path)
+            .chain(&system)
+            .map(PathBuf::as_path)
+            .collect();
+        for w in &write {
+            if let Some(p) = protected.iter().find(|p| overlaps(w, p)) {
+                return Err(Refusal::new(
+                    "path_overlap",
+                    format!("쓰기 경로 {}가 {}와 겹칩니다", w.display(), p.display()),
+                ));
+            }
+        }
+        for r in &read {
+            if let Some(w) = write.iter().find(|w| r.starts_with(w)) {
+                return Err(Refusal::new(
+                    "path_overlap",
+                    format!(
+                        "읽기 경로 {}가 쓰기 경로 {} 안에 있습니다",
+                        r.display(),
+                        w.display()
+                    ),
+                ));
+            }
+        }
+
+        let home = host
+            .home
+            .filter(|h| h.is_absolute())
+            .ok_or_else(|| Refusal::new("path_credential", "홈 디렉터리를 알 수 없습니다"))?;
+        let credentials = credential_paths(home);
+        for p in read.iter().chain(&write) {
+            if let Some(c) = credentials.iter().find(|c| overlaps(p, c)) {
+                return Err(Refusal::new(
+                    "path_credential",
+                    format!(
+                        "{}가 자격 증명 경로 {}와 겹칩니다",
+                        p.display(),
+                        c.display()
+                    ),
+                ));
+            }
+        }
+
+        if let Some(p) = path
+            .iter()
+            .find(|p| !system.iter().chain(&read).any(|r| p.starts_with(r)))
+        {
+            return Err(Refusal::new(
+                "path_not_readable",
+                format!("env.path의 {}를 읽을 수 없습니다", p.display()),
+            ));
+        }
+
+        let cwd = std::fs::canonicalize(host.cwd)
+            .map_err(|e| Refusal::new("cwd_outside", e.to_string()))?;
+        if !read.iter().chain(&write).any(|p| cwd.starts_with(p)) {
+            return Err(Refusal::new(
+                "cwd_outside",
+                format!("현재 디렉터리 {}가 허용 경로 밖입니다", cwd.display()),
+            ));
+        }
+
+        let env = self
+            .pass
+            .into_iter()
+            .map(|name| match (host.env)(&name).map(OsString::into_string) {
+                Some(Ok(value)) => Ok((name, value)),
+                _ => Err(Refusal::new(
+                    "env_missing",
+                    format!("{name}이 없거나 UTF-8이 아닙니다"),
+                )),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(Resolved {
+            read,
+            write,
+            domains: self.domains,
+            path,
+            env,
+            kind: self.kind,
+            package_dir,
+            node,
+            home: home.to_path_buf(),
+        })
+    }
+}
+
+/// 호스트에 있는 시스템 읽기 경로. 링크 자체를 허용해야 해서 적힌 그대로 쓴다.
+pub(super) fn system_read_paths() -> impl Iterator<Item = &'static str> {
+    SYSTEM_READ_PATHS
+        .iter()
+        .copied()
+        .filter(|p| Path::new(p).exists())
+}
+
+/// 겹침과 포함 검사에 쓰는 시스템 읽기 경로. 적힌 경로와 정규 경로를 모두 담는다.
+fn system_paths() -> Vec<PathBuf> {
+    system_read_paths()
+        .flat_map(|p| {
+            [Some(PathBuf::from(p)), std::fs::canonicalize(p).ok()]
+                .into_iter()
+                .flatten()
+        })
+        .collect()
+}
+
+/// 아직 없는 경로도 문자열로 비교하고, 있으면 정규 경로도 비교한다.
+fn credential_paths(home: &Path) -> Vec<PathBuf> {
+    let homes = [Some(home.to_path_buf()), std::fs::canonicalize(home).ok()];
+    let mut out = Vec::new();
+    for base in homes.into_iter().flatten() {
+        for name in CREDENTIAL_PATHS {
+            let literal = base.join(name);
+            out.extend(std::fs::canonicalize(&literal).ok());
+            out.push(literal);
+        }
+    }
+    out
+}
+
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn canonical(path: &str) -> Result<PathBuf, Refusal> {
+    let resolved = std::fs::canonicalize(path)
+        .map_err(|e| Refusal::new("path_missing", format!("{path}: {e}")))?;
+    match resolved.to_str() {
+        Some(s) if s != "/" && !s.contains(char::is_control) => Ok(resolved),
+        _ => Err(Refusal::new(
+            "path_missing",
+            format!("{path}의 정규 경로를 쓸 수 없습니다"),
+        )),
+    }
+}
+
+fn canonical_all(paths: &[String]) -> Result<Vec<PathBuf>, Refusal> {
+    paths.iter().map(|p| canonical(p)).collect()
+}
+
+fn check_path(field: &str, path: &str) -> Result<(), Refusal> {
+    let ok = !path.contains(char::is_control)
+        && path
+            .strip_prefix('/')
+            .is_some_and(|rest| rest.split('/').all(|part| !matches!(part, "" | "." | "..")));
+    if ok {
+        Ok(())
+    } else {
+        Err(Refusal::new(
+            "policy_path",
+            format!("{field}의 경로가 올바르지 않습니다: {path}"),
+        ))
+    }
+}
+
+fn check_paths(field: &str, paths: &[String]) -> Result<(), Refusal> {
+    let mut seen = BTreeSet::new();
+    for path in paths {
+        check_path(field, path)?;
+        // PATH는 `:`로 잇는다. 한 항목에 `:`가 있으면 검사하지 않은 디렉터리가 더해진다
+        if field == "env.path" && path.contains(':') {
+            return Err(Refusal::new(
+                "policy_path",
+                format!("env.path에 `:`가 있습니다: {path}"),
+            ));
+        }
+        if !seen.insert(path) {
+            return Err(Refusal::new(
+                "policy_path",
+                format!("{field}에 같은 경로가 두 번 있습니다: {path}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_domain(entry: &str) -> Option<(String, u16)> {
+    let (host, port) = match entry.split_once(':') {
+        Some((host, port)) => {
+            if port.starts_with('0') || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (host, port.parse().ok()?)
+        }
+        None => (entry, 443),
+    };
+    let labels: Vec<&str> = host.split('.').collect();
+    let label_ok = |label: &&str| {
+        (1..=63).contains(&label.len())
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    };
+    // 마지막 라벨이 영문자로 시작해야 IP 리터럴과 축약 IP가 걸린다
+    let last = labels.last()?;
+    let ok = host.len() <= 253
+        && labels.len() >= 2
+        && labels.iter().all(label_ok)
+        && last.starts_with(|c: char| c.is_ascii_lowercase())
+        && *last != "localhost";
+    ok.then(|| (host.to_owned(), port))
+}
+
+fn parse_domains(entries: &[String]) -> Result<Vec<(String, u16)>, Refusal> {
+    let mut out = Vec::new();
+    for entry in entries {
+        let domain = parse_domain(entry)
+            .filter(|d| !out.contains(d))
+            .ok_or_else(|| {
+                Refusal::new(
+                    "policy_domain",
+                    format!("network.domains의 값이 올바르지 않거나 겹칩니다: {entry}"),
+                )
+            })?;
+        out.push(domain);
+    }
+    Ok(out)
+}
+
+fn env_name_allowed(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let well_formed = bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    let upper = name.to_ascii_uppercase();
+    well_formed
+        && !RESERVED_ENV_NAMES.contains(&upper.as_str())
+        && !RESERVED_ENV_PREFIXES.iter().any(|p| upper.starts_with(p))
+        && !upper.ends_with(RESERVED_ENV_SUFFIX)
+}
+
+fn check_env_names(names: &[String]) -> Result<(), Refusal> {
+    let mut seen = BTreeSet::new();
+    for name in names {
+        if !env_name_allowed(name) || !seen.insert(name) {
+            return Err(Refusal::new(
+                "policy_env",
+                format!("env.pass에 쓸 수 없거나 겹치는 이름입니다: {name}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    const EXAMPLE: &str = include_str!("../../testdata/sandbox/policy.toml");
+
+    fn code(source: &str) -> &'static str {
+        Policy::parse(source.as_bytes()).unwrap_err().code
+    }
+
+    #[test]
+    fn example_file_parses() {
+        let policy = Policy::parse(EXAMPLE.as_bytes()).unwrap();
+        assert_eq!(policy.domains, [("api.example.com".to_owned(), 443)]);
+        assert_eq!(policy.pass, ["LANG", "MODEL_API_KEY"]);
+        assert_eq!(policy.kind, BackendKind::Srt);
+    }
+
+    #[test]
+    fn unknown_field_is_rejected_in_every_table() {
+        let cases = [
+            format!("extra = 1\n{EXAMPLE}"),
+            EXAMPLE.replace("[filesystem]\n", "[filesystem]\nextra = 1\n"),
+            EXAMPLE.replace("[network]\n", "[network]\nextra = 1\n"),
+            EXAMPLE.replace("[env]\n", "[env]\nextra = 1\n"),
+            EXAMPLE.replace("[backend]\n", "[backend]\nextra = 1\n"),
+            format!("{EXAMPLE}\n[extra]\nvalue = 1\n"),
+        ];
+        for source in cases {
+            assert_ne!(source, EXAMPLE);
+            let refusal = Policy::parse(source.as_bytes()).unwrap_err();
+            assert_eq!(refusal.code, "policy_malformed", "{source}");
+            assert!(refusal.detail.contains("extra"), "{}", refusal.detail);
+        }
+    }
+
+    #[test]
+    fn positional_array_is_rejected() {
+        let tables = [
+            ("filesystem", r#"[["/opt/node"], ["/srv/agent/work"]]"#),
+            ("network", r#"[["api.example.com"]]"#),
+            ("env", r#"[["/usr/bin"], []]"#),
+            ("backend", r#"["srt", "/opt/srt", "/opt/node/bin/node"]"#),
+        ];
+        for (name, array) in tables {
+            // 그 절을 지우고 최상위 배열로 다시 적는다
+            let start = EXAMPLE.find(&format!("[{name}]")).unwrap();
+            let end = EXAMPLE[start + 1..]
+                .find("\n[")
+                .map_or(EXAMPLE.len(), |i| start + 1 + i);
+            let rest = format!("{}{}", &EXAMPLE[..start], &EXAMPLE[end..]);
+            let source = rest.replacen(
+                "version = 1\n",
+                &format!("version = 1\n{name} = {array}\n"),
+                1,
+            );
+            let refusal = Policy::parse(source.as_bytes()).unwrap_err();
+            assert_eq!(refusal.code, "policy_malformed", "{source}");
+            assert_eq!(refusal.detail, format!("{name}은 테이블이어야 합니다"));
+        }
+    }
+
+    #[test]
+    fn missing_field_is_rejected() {
+        let lines = [
+            "version = ",
+            "read = ",
+            "write = ",
+            "domains = ",
+            "path = ",
+            "pass = ",
+            "kind = ",
+            "package_dir = ",
+            "node = ",
+        ];
+        for prefix in lines {
+            let source: String = EXAMPLE
+                .lines()
+                .filter(|l| !l.starts_with(prefix))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            assert_eq!(source.lines().count(), EXAMPLE.lines().count() - 1);
+            assert_eq!(code(&source), "policy_malformed", "{prefix}");
+        }
+        assert_eq!(code(""), "policy_malformed");
+    }
+
+    #[test]
+    fn malformed_policy_is_rejected() {
+        let duplicate = EXAMPLE.replace("[env]\n", "[env]\npass = []\n");
+        assert_eq!(code(&duplicate), "policy_malformed");
+        let wrong_type = EXAMPLE.replace("version = 1", "version = \"1\"");
+        assert_eq!(code(&wrong_type), "policy_malformed");
+        let unknown_kind = EXAMPLE.replace("kind = \"srt\"", "kind = \"bwrap\"");
+        assert_eq!(code(&unknown_kind), "policy_malformed");
+        assert_eq!(
+            Policy::parse(&[0xff, 0xfe]).unwrap_err().code,
+            "policy_malformed"
+        );
+        let padded = format!("{EXAMPLE}#{}", "a".repeat(MAX_POLICY_BYTES - EXAMPLE.len()));
+        assert_eq!(padded.len(), MAX_POLICY_BYTES + 1);
+        assert_eq!(code(&padded), "policy_too_large");
+        assert!(Policy::parse(&padded.as_bytes()[..MAX_POLICY_BYTES]).is_ok());
+        let version = EXAMPLE.replace("version = 1", "version = 2");
+        assert_eq!(code(&version), "policy_version");
+    }
+
+    #[test]
+    fn error_does_not_echo_source() {
+        for source in [
+            "API_TOKEN=hunter2\n",
+            "API_TOKEN = \"hunter2\n",
+            "version = 1\nsecret = \"hunter2\"\n",
+        ] {
+            let text = Policy::parse(source.as_bytes()).unwrap_err().to_string();
+            assert!(!text.contains("hunter2"), "{text}");
+            assert!(!text.contains('\n'), "{text}");
+            assert!(text.contains("행: "), "{text}");
+        }
+    }
+
+    #[test]
+    fn path_rules() {
+        for good in ["/a", "/a/b c", "/a/*?[x]", "/a/..b"] {
+            assert!(check_path("f", good).is_ok(), "{good}");
+        }
+        for bad in [
+            "", "a", "./a", "~", "~/a", "/", "/a/..", "/../a", "/a/./b", "/a//b", "//a", "/a/",
+            "/a\nb", "/a\0b",
+        ] {
+            assert_eq!(
+                check_path("f", bad).unwrap_err().code,
+                "policy_path",
+                "{bad:?}"
+            );
+        }
+        let twice = EXAMPLE.replace(r#"read = ["/opt/node"]"#, r#"read = ["/a", "/a"]"#);
+        assert_eq!(code(&twice), "policy_path");
+        let colon = EXAMPLE.replace(r#""/usr/bin""#, r#""/usr/bin:/tmp""#);
+        assert_eq!(code(&colon), "policy_path");
+        for field in [
+            (r#"write = ["/srv/agent/work"]"#, r#"write = ["work"]"#),
+            (r#"node = "/opt/node/bin/node""#, r#"node = "node""#),
+            ("package_dir = \"/opt", "package_dir = \"opt"),
+        ] {
+            assert_eq!(code(&EXAMPLE.replace(field.0, field.1)), "policy_path");
+        }
+    }
+
+    #[test]
+    fn domain_rules() {
+        assert_eq!(parse_domain("a.com"), Some(("a.com".into(), 443)));
+        assert_eq!(parse_domain("a.com:80"), Some(("a.com".into(), 80)));
+        assert_eq!(
+            parse_domain("xn--3e0b707e.a-1.com:65535"),
+            Some(("xn--3e0b707e.a-1.com".into(), 65535))
+        );
+        let long_label = format!("{}.com", "a".repeat(64));
+        let long_host = format!("{}com", "abcdefg.".repeat(32));
+        for bad in [
+            "",
+            "com",
+            "localhost",
+            "a.localhost",
+            "127.0.0.1",
+            "127.1",
+            "0x7f.1",
+            "2130706433",
+            "[::1]",
+            "::1",
+            "fe80::1%en0",
+            "*.example.com",
+            "*",
+            "A.com",
+            "a.com.",
+            ".a.com",
+            "-a.com",
+            "a-.com",
+            "a.com:",
+            "a.com:0",
+            "a.com:080",
+            "a.com:65536",
+            "a.com:+1",
+            "a.com\0",
+            "a.com\r\n",
+            "evil.com:443.allowed.com",
+            long_label.as_str(),
+            long_host.as_str(),
+        ] {
+            assert_eq!(parse_domain(bad), None, "{bad:?}");
+        }
+        let same = vec!["a.com".to_owned(), "a.com:443".to_owned()];
+        assert_eq!(parse_domains(&same).unwrap_err().code, "policy_domain");
+    }
+
+    #[test]
+    fn reserved_env_names() {
+        for good in ["LANG", "MODEL_API_KEY", "_X", "HOME", "NODE", "PROXY_URL"] {
+            assert!(env_name_allowed(good), "{good}");
+        }
+        let exact = RESERVED_ENV_NAMES.iter().map(|n| (*n).to_owned());
+        let prefixed = RESERVED_ENV_PREFIXES.iter().map(|p| format!("{p}X"));
+        let others = [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "NO_PROXY",
+            "node_options",
+            "",
+            "1A",
+            "A-B",
+            "A=B",
+            "A B",
+            "가",
+        ]
+        .map(str::to_owned);
+        for bad in exact.chain(prefixed).chain(others) {
+            assert!(!env_name_allowed(&bad), "{bad:?}");
+        }
+        // 해석 단계가 이 검사를 실제로 부르는지 확인한다
+        for pass in [
+            r#""LANG", "NODE_OPTIONS""#,
+            r#""https_proxy""#,
+            r#""LANG", "LANG""#,
+        ] {
+            let source = EXAMPLE.replace(r#""LANG", "MODEL_API_KEY""#, pass);
+            assert_eq!(code(&source), "policy_env", "{pass}");
+        }
+    }
+
+    /// 호스트 검사에 쓰는 임시 디렉터리 배치.
+    struct Fixture {
+        root: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Fixture {
+            let base =
+                std::env::temp_dir().join(format!("bot-guard-unit-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&base).unwrap();
+            let root = std::fs::canonicalize(base).unwrap();
+            for dir in [
+                "home/.ssh",
+                "home/.config",
+                "home/work",
+                "ws/sub",
+                "ro/bin",
+                "pkg/inner",
+                "bin",
+                "tools",
+                "conf",
+                "other",
+            ] {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            for file in ["tools/node", "conf/policy.toml", "bin/launcher"] {
+                std::fs::write(root.join(file), "").unwrap();
+            }
+            Fixture { root }
+        }
+
+        fn at(&self, name: &str) -> String {
+            self.root.join(name).to_str().unwrap().to_owned()
+        }
+
+        fn policy(&self, read: &[&str], write: &[&str], path: &[&str]) -> Policy {
+            let list = |items: &[&str]| {
+                items
+                    .iter()
+                    .map(|i| match i.strip_prefix('/') {
+                        Some(_) => (*i).to_owned(),
+                        None => self.at(i),
+                    })
+                    .collect()
+            };
+            Policy {
+                read: list(read),
+                write: list(write),
+                domains: Vec::new(),
+                path: list(path),
+                pass: vec!["SECRET_VALUE".to_owned()],
+                kind: BackendKind::Srt,
+                package_dir: self.at("pkg"),
+                node: self.at("tools/node"),
+            }
+        }
+
+        fn resolve_with(
+            &self,
+            policy: Policy,
+            cwd: &str,
+            home: Option<&str>,
+            env: Option<&str>,
+        ) -> Result<Resolved, Refusal> {
+            let home = home.map(|h| self.root.join(h));
+            let env = env.map(OsString::from);
+            policy.resolve(&Host {
+                policy_file: &self.root.join("conf/policy.toml"),
+                launcher: &self.root.join("bin/launcher"),
+                cwd: &self.root.join(cwd),
+                home: home.as_deref(),
+                env: &|_| env.clone(),
+            })
+        }
+
+        fn resolve(&self, read: &[&str], write: &[&str]) -> Result<Resolved, Refusal> {
+            let policy = self.policy(read, write, &["/usr/bin"]);
+            let cwd = write.first().or(read.first()).unwrap_or(&"other");
+            self.resolve_with(policy, cwd, Some("home"), Some("v"))
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.root).unwrap();
+        }
+    }
+
+    fn refused(result: Result<Resolved, Refusal>) -> &'static str {
+        result.unwrap_err().code
+    }
+
+    #[test]
+    fn write_cannot_cover_launcher_parts() {
+        let f = Fixture::new("overlap");
+        f.resolve(&["ro"], &["ws"]).unwrap();
+        // 상위, 동일, 하위
+        for write in [
+            "conf",
+            "bin",
+            "tools",
+            "pkg",
+            "pkg/inner",
+            "/usr",
+            "/usr/lib",
+        ] {
+            assert_eq!(refused(f.resolve(&[], &[write])), "path_overlap", "{write}");
+        }
+        // 정책 파일, 실행 파일, node를 가리키는 쓰기 항목은 디렉터리가 아니라서 걸린다
+        for write in ["conf/policy.toml", "bin/launcher", "tools/node"] {
+            assert_eq!(refused(f.resolve(&[], &[write])), "path_missing", "{write}");
+        }
+        // 모든 대상의 상위
+        assert_eq!(
+            refused(f.resolve(&[], &[f.root.to_str().unwrap()])),
+            "path_overlap"
+        );
+        for write in ["ro", "ro/bin"] {
+            let policy = f.policy(&["ro"], &[write], &["ro/bin"]);
+            let result = f.resolve_with(policy, write, Some("home"), Some("v"));
+            assert_eq!(refused(result), "path_overlap", "env.path: {write}");
+        }
+        // env.path의 하위에 쓰기
+        std::fs::create_dir_all(f.root.join("ro/bin/sub")).unwrap();
+        let policy = f.policy(&["ro"], &["ro/bin/sub"], &["ro/bin"]);
+        let result = f.resolve_with(policy, "ro", Some("home"), Some("v"));
+        assert_eq!(refused(result), "path_overlap");
+        // 링크를 따라간 결과로 비교한다
+        symlink(f.root.join("conf"), f.root.join("conf-link")).unwrap();
+        assert_eq!(refused(f.resolve(&[], &["conf-link"])), "path_overlap");
+    }
+
+    #[test]
+    fn credential_paths_are_refused() {
+        let f = Fixture::new("credential");
+        f.resolve(&["home/work"], &[]).unwrap();
+        symlink(f.root.join("home/.ssh"), f.root.join("ssh-link")).unwrap();
+        for path in ["home", "home/.ssh", "home/.config", "ssh-link"] {
+            assert_eq!(
+                refused(f.resolve(&[path], &[])),
+                "path_credential",
+                "{path}"
+            );
+            assert_eq!(
+                refused(f.resolve(&[], &[path])),
+                "path_credential",
+                "{path}"
+            );
+        }
+        // 자격 증명 경로가 링크면 가리키는 곳도 막는다
+        symlink(f.root.join("other"), f.root.join("home/.aws")).unwrap();
+        assert_eq!(refused(f.resolve(&["other"], &[])), "path_credential");
+        // 홈이 링크여도 정규 경로로 비교한다
+        symlink(f.root.join("home"), f.root.join("home-link")).unwrap();
+        let policy = f.policy(&["home/.ssh"], &[], &["/usr/bin"]);
+        let result = f.resolve_with(policy, "home/.ssh", Some("home-link"), Some("v"));
+        assert_eq!(refused(result), "path_credential");
+        for home in [None, Some("")] {
+            let policy = f.policy(&["ro"], &[], &["/usr/bin"]);
+            let relative = home.map(Path::new);
+            let result = policy.resolve(&Host {
+                policy_file: &f.root.join("conf/policy.toml"),
+                launcher: &f.root.join("bin/launcher"),
+                cwd: &f.root.join("ro"),
+                home: relative,
+                env: &|_| Some("v".into()),
+            });
+            assert_eq!(refused(result), "path_credential", "{home:?}");
+        }
+    }
+
+    #[test]
+    fn host_checks() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let f = Fixture::new("host");
+        let ok = f.resolve(&["ro"], &["ws"]).unwrap();
+        assert_eq!(ok.write, [f.root.join("ws")]);
+        // write가 read 아래에 있는 것은 허용
+        f.resolve(&[f.root.join("ws").to_str().unwrap()], &["ws/sub"])
+            .unwrap();
+        assert_eq!(refused(f.resolve(&["ws/sub"], &["ws"])), "path_overlap");
+        assert_eq!(refused(f.resolve(&["ws"], &["ws"])), "path_overlap");
+
+        assert_eq!(refused(f.resolve(&["nowhere"], &[])), "path_missing");
+        assert_eq!(refused(f.resolve(&[], &["nowhere"])), "path_missing");
+        assert!(!f.root.join("nowhere").exists());
+        let mut policy = f.policy(&["ro"], &[], &["/usr/bin"]);
+        policy.node = f.at("tools");
+        let result = f.resolve_with(policy, "ro", Some("home"), Some("v"));
+        assert_eq!(refused(result), "path_missing");
+
+        let policy = f.policy(&["ro"], &[], &["other"]);
+        let result = f.resolve_with(policy, "ro", Some("home"), Some("v"));
+        assert_eq!(refused(result), "path_not_readable");
+        let policy = f.policy(&["ro"], &[], &["ro/bin"]);
+        f.resolve_with(policy, "ro", Some("home"), Some("v"))
+            .unwrap();
+
+        std::fs::create_dir(f.root.join("a:b")).unwrap();
+        symlink(f.root.join("a:b"), f.root.join("colon-link")).unwrap();
+        let policy = f.policy(&["a:b"], &[], &["colon-link"]);
+        let result = f.resolve_with(policy, "a:b", Some("home"), Some("v"));
+        assert_eq!(refused(result), "policy_path");
+
+        let policy = f.policy(&["ro"], &["ws"], &["/usr/bin"]);
+        let result = f.resolve_with(policy, "other", Some("home"), Some("v"));
+        assert_eq!(refused(result), "cwd_outside");
+
+        let policy = f.policy(&["ro"], &[], &["/usr/bin"]);
+        let result = f.resolve_with(policy, "ro", Some("home"), None);
+        assert_eq!(refused(result), "env_missing");
+        let policy = f.policy(&["ro"], &[], &["/usr/bin"]);
+        let result = policy.resolve(&Host {
+            policy_file: &f.root.join("conf/policy.toml"),
+            launcher: &f.root.join("bin/launcher"),
+            cwd: &f.root.join("ro"),
+            home: Some(&f.root.join("home")),
+            env: &|_| Some(OsString::from_vec(vec![0xff])),
+        });
+        assert_eq!(refused(result), "env_missing");
+    }
+
+    #[test]
+    fn debug_hides_env_values() {
+        let f = Fixture::new("debug");
+        let policy = f.policy(&["ro"], &[], &["/usr/bin"]);
+        let resolved = f
+            .resolve_with(policy, "ro", Some("home"), Some("hunter2"))
+            .unwrap();
+        let text = format!("{resolved:?}");
+        assert!(text.contains("SECRET_VALUE"), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+    }
+}

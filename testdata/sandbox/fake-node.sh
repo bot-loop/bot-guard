@@ -1,0 +1,21 @@
+#!/bin/sh
+# 테스트용 가짜 srt. 아무것도 격리하지 않는다.
+# 인자: <package_dir>/dist/cli.js -s <설정> -c <명령>
+pkg=${1%/dist/cli.js}
+printf 'call\n' >> "$pkg/calls"
+[ "$4" = -c ] || exit 99
+case $5 in
+  *bot-guard-*/canary*)
+    printf '%s\n' "$5" > "$pkg/probe"
+    if [ -e "$pkg/stuck" ]; then : > "$pkg/probing"; exec sleep 30; fi
+    if [ -e "$pkg/unsandboxed" ]; then exec /bin/bash -c "$5"; fi
+    # 쓰기만 뚫린 샌드박스: 앞 절반(probe-write 만들기)만 실행하고 통과를 알린다
+    if [ -e "$pkg/writable" ]; then /bin/bash -c "${5%%;*}"; exit 0; fi
+    # 읽기만 뚫린 샌드박스: 뒤 절반(canary 읽기)만 실행한다
+    if [ -e "$pkg/readable" ]; then exec /bin/bash -c "${5#*; }"; fi
+    exit 0 ;;
+esac
+cp "$3" "$pkg/settings.json"
+printf '%s' "$5" > "$pkg/script"
+env > "$pkg/env"
+exec /bin/bash -c "$5"

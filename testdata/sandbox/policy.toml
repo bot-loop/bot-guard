@@ -1,0 +1,17 @@
+version = 1
+
+[filesystem]
+read = ["/opt/node"]
+write = ["/srv/agent/work"]
+
+[network]
+domains = ["api.example.com"]
+
+[env]
+path = ["/opt/node/bin", "/usr/bin", "/bin"]
+pass = ["LANG", "MODEL_API_KEY"]
+
+[backend]
+kind = "srt"
+package_dir = "/opt/srt/node_modules/@anthropic-ai/sandbox-runtime"
+node = "/opt/node/bin/node"
