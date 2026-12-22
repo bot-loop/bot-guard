@@ -51,6 +51,7 @@ pub(super) enum Failure {
     UnsupportedMediaType,
     UpstreamRedirect(u16),
     UpstreamStatus(u16),
+    UpstreamNotFile,
     UpstreamNotText,
     UpstreamTooLarge,
     UpstreamUnreachable,
@@ -73,6 +74,7 @@ impl Failure {
             Failure::HeadTooLarge => 431,
             Failure::UpstreamRedirect(_)
             | Failure::UpstreamStatus(_)
+            | Failure::UpstreamNotFile
             | Failure::UpstreamNotText
             | Failure::UpstreamTooLarge
             | Failure::UpstreamUnreachable
@@ -95,6 +97,7 @@ impl Failure {
             Failure::UnsupportedMediaType => "unsupported_media_type",
             Failure::UpstreamRedirect(_) => "upstream_redirect",
             Failure::UpstreamStatus(_) => "upstream_status",
+            Failure::UpstreamNotFile => "upstream_not_file",
             Failure::UpstreamNotText => "upstream_not_text",
             Failure::UpstreamTooLarge => "upstream_too_large",
             Failure::UpstreamUnreachable => "upstream_unreachable",

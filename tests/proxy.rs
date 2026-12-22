@@ -104,7 +104,7 @@ accept = "application/vnd.test+json"
 [[tools]]
 name = "get_item"
 upstream = "up"
-path = "/repos/{{repo}}/items/{{number}}/{{ref}}"
+path = "/repos/{{repo}}/git/trees/{{ref}}?recursive={{number}}"
 [tools.args.repo]
 kind = "one_of"
 values = ["org/repo"]
@@ -121,6 +121,41 @@ kind = "segment"
         std::fs::write(&path, config).unwrap();
         path
     }
+}
+
+/// `contents` 도구 하나와 저장된 질의 도구 하나를 둔 서버.
+fn start_with_files(dir: &Dir, upstream: &Upstream) -> Server {
+    dir.token(TOKEN, 0o600);
+    let config = format!(
+        r#"version = 1
+[upstreams.up]
+base_url = "http://127.0.0.1:{port}"
+token_file = "{token}"
+accept = "application/vnd.github.raw+json"
+[[tools]]
+name = "read_file"
+upstream = "up"
+path = "/repos/{{repo}}/contents/{{path}}"
+[tools.args]
+repo = {{ kind = "one_of", values = ["org/repo"] }}
+path = {{ kind = "file_path" }}
+[[tools]]
+name = "merge_rate"
+upstream = "up"
+path = "/v1/queries/merge-rate?since={{since}}"
+[tools.args]
+since = {{ kind = "segment" }}
+"#,
+        port = upstream.port,
+        token = dir.path("token").display()
+    );
+    let path = dir.path("files.toml");
+    std::fs::write(&path, config).unwrap();
+    Server::spawn(command(&path, "127.0.0.1:0"))
+}
+
+fn read_file(path: &str) -> String {
+    json!({"tool": "read_file", "args": {"repo": "org/repo", "path": path}}).to_string()
 }
 
 impl Drop for Dir {
@@ -280,7 +315,7 @@ fn allowed_call_returns_body() {
     let requests = upstream.requests();
     assert_eq!(requests.len(), 1);
     let head = requests[0].to_ascii_lowercase();
-    assert!(head.starts_with("get /repos/org/repo/items/16/main http/1.1\r\n"));
+    assert!(head.starts_with("get /repos/org/repo/git/trees/main?recursive=16 http/1.1\r\n"));
     assert!(head.contains("\r\naccept: application/vnd.test+json\r\n"));
     assert!(head.contains("\r\naccept-encoding: identity\r\n"));
     assert!(head.contains("\r\nuser-agent: bot-guard/"));
@@ -367,6 +402,77 @@ fn escaping_args_never_reach_upstream() {
         .call(&call_body("org/repo", 101, "main"))
         .assert_refused(403, "bad_args");
     assert_eq!(upstream.requests().len(), 0);
+}
+
+#[test]
+fn file_path_bypass_never_reaches_upstream() {
+    let raw = "Content-Type: application/vnd.github.raw+json\r\n";
+    let upstream = Upstream::fixed(response("200 OK", raw, b"text"));
+    let dir = Dir::new("file-path");
+    let server = start_with_files(&dir, &upstream);
+    let long = "a/".repeat(512) + "a";
+    assert_eq!(long.len(), 1025);
+    for bad in [
+        "../x",
+        "a/../../x",
+        "%2e%2e/x",
+        "%252e%252e/x",
+        "a?b",
+        "a/",
+        "/a",
+        "a//b",
+        long.as_str(),
+    ] {
+        server.call(&read_file(bad)).assert_refused(403, "bad_args");
+    }
+    assert_eq!(upstream.requests().len(), 0);
+    let answer = server.call(&read_file("src/a.rs"));
+    assert_eq!(answer.http, 200, "{}", answer.raw);
+    assert!(upstream.requests()[0].starts_with("GET /repos/org/repo/contents/src/a.rs HTTP/1.1"));
+}
+
+#[test]
+fn directory_listing_is_dropped() {
+    let listing = br#"[{"download_url":"https://example.com/a?token=OTHERSECRET"}]"#;
+    for headers in [
+        "Content-Type: application/json\r\n",
+        "Content-Type: application/json; charset=utf-8\r\n",
+        "Content-Type: application/json; a=application/vnd.github.raw+json\r\n",
+        "Content-Type: application/vnd.github.raw+jsonx\r\n",
+        "",
+    ] {
+        let upstream = Upstream::fixed(response("200 OK", headers, listing));
+        let dir = Dir::new("listing");
+        let server = start_with_files(&dir, &upstream);
+        let answer = server.call(&read_file("src"));
+        answer.assert_refused(502, "upstream_not_file");
+        assert_eq!(upstream.requests().len(), 1);
+        assert!(!answer.raw.contains("OTHERSECRET"), "{}", answer.raw);
+        let stderr = server.stop();
+        assert!(!stderr.contains("OTHERSECRET"), "{stderr}");
+        assert!(stderr.contains("tool=read_file result=upstream_not_file status=200"));
+    }
+    let raw = "Content-Type: application/vnd.github.raw+json; charset=utf-8\r\n";
+    let upstream = Upstream::fixed(response("200 OK", raw, b"fn main() {}"));
+    let dir = Dir::new("raw");
+    let server = start_with_files(&dir, &upstream);
+    let answer = server.call(&read_file("src/main.rs"));
+    assert_eq!(answer.body, json!({"ok": true, "body": "fn main() {}"}));
+}
+
+#[test]
+fn saved_query_is_forwarded() {
+    let upstream = Upstream::fixed(ok(b"[]"));
+    let dir = Dir::new("query");
+    let server = start_with_files(&dir, &upstream);
+    let call = |since: &str| {
+        server.call(&json!({"tool": "merge_rate", "args": {"since": since}}).to_string())
+    };
+    assert_eq!(call("4w").body, json!({"ok": true, "body": "[]"}));
+    call("4w&team=x").assert_refused(403, "bad_args");
+    let requests = upstream.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].starts_with("GET /v1/queries/merge-rate?since=4w HTTP/1.1\r\n"));
 }
 
 #[test]
