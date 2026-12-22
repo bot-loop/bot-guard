@@ -36,7 +36,7 @@ pub fn sign_bytes(payload: &[u8]) -> Vec<u8> {
 /// payload 바이트에 서명한 봉투 바이트.
 pub fn sign(payload: &[u8]) -> Vec<u8> {
     format!(
-        r#"{{"v":1,"key_id":"{KEY_ID}","payload":"{}","sig":"{}"}}"#,
+        r#"{{"v":2,"key_id":"{KEY_ID}","payload":"{}","sig":"{}"}}"#,
         B64.encode(payload),
         B64.encode(sign_bytes(payload))
     )
