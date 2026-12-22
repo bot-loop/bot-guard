@@ -180,18 +180,26 @@ pub struct DefError { pub action: String, pub field: &'static str }
 /// 카드의 정규 표현 바이트. 정의에 없는 파라미터가 있으면 None.
 pub fn card_canonical(a: &Approval, def: &ActionDef) -> Option<Vec<u8>>;
 
-pub fn verify(envelope_bytes: &[u8], cfg: &ApprovalConfig, defs: &ActionDefs, now_unix: i64)
+// verify의 모양은 그대로
+pub fn verify(envelope_bytes: &[u8], cfg: &ApprovalConfig, now_unix: i64)
     -> Result<Verified, ApprovalError>;
+
+// src/config.rs
+pub struct ApprovalConfig {
+    // 기존 필드, 이어서
+    pub actions: ActionDefs,
+}
 
 // ApprovalError에 더하는 변형
 UnknownActionType { action: String, version: String } // "unknown_action_type"
 CardMismatch                                          // "card_mismatch"
 ```
 
-- `defs`는 필수 인자. 카드를 대조하지 않는 `verify`나 나중에 부르는 별도 함수를 두지 않음. `Verified`가 있으면 카드 대조를 통과한 것
-- `ActionDefs`가 비어 있으면 모든 문서가 `unknown_action_type`
-- `guard.toml`과 `src/config.rs`는 그대로
-- 이 저장소의 `verify` 호출자는 지금 테스트뿐. `bot-guard#5`는 `Verified`를 받는 모양으로 만들면 이 변경과 부딪치지 않음
+- 정의는 `ApprovalConfig.actions`에 둠. `bot-guard#5`의 실행기(`docs/design/tasks/bg-5.md`)가 `run`과 되읽기에서 `verify(envelope, cfg, now)`를 부르므로 호출부를 고치지 않아도 두 곳 모두 카드를 대조함
+- 카드를 대조하지 않는 `verify`나 나중에 부르는 별도 함수를 두지 않음
+- `guard.toml` 형식은 그대로. `GuardConfig::from_toml_str`는 `actions`를 빈 값으로 두고, 정의를 채우는 일은 `bot-guard#4`가 맡음
+- `actions`가 비어 있으면 모든 문서가 `unknown_action_type`. 채우는 것을 잊으면 실행이 멈춤
+- 되읽기는 저장한 봉투를 다시 검증함. 끝나지 않은 실행이 남아 있는 동안 그 정의 버전이나 템플릿 번호를 지우면 `envelope_unverifiable`로 미확인에 남음. 지우기 전에 끝나지 않은 행이 없는지 확인
 
 `ActionDefs::new`가 확인하는 것. 어기면 `DefError`이고 하나라도 틀리면 전체를 만들지 않음.
 
@@ -231,26 +239,31 @@ CardMismatch                                          // "card_mismatch"
 ### 템플릿을 바꾸는 절차
 
 - 카드에 담는 값, 키 순서, 화면 문구나 배치를 바꾸면 `card_template`을 올림. 화면만 바꿔도 올리는 이유는 해시가 「이 값을 이 규칙으로 그린 화면」을 가리키기 때문
-- 순서: `bot-guard`가 새 번호를 함께 받는 판 배포 → `bot-approval`이 새 번호로 발급 → 옛 문서의 `expires_at`이 지난 뒤 `bot-guard`에서 옛 번호 삭제
+- 순서: `bot-guard`가 새 번호를 함께 받는 판 배포 → `bot-approval`이 새 번호로 발급 → 옛 문서의 `expires_at`이 지나고 옛 번호로 시작해 끝나지 않은 실행이 없을 때 `bot-guard`에서 옛 번호 삭제
 
 ## 파일별 변경
 
 | 파일 | 변경 |
 |---|---|
 | `src/approval/card.rs` | 새 파일. 위 카드 타입, `ActionDefs`, 정규 표현, 해시 대조 |
-| `src/approval/mod.rs` | `Approval` 필드 둘, `verify`의 `defs` 인자와 12·13단계, 내보내기. `Attachment`에 `Serialize` 추가 |
+| `src/approval/mod.rs` | `Approval` 필드 둘, `verify`의 12·13단계, 내보내기. `Attachment`에 `Serialize` 추가 |
 | `src/approval/params.rs` | `ParamValue::List`, 배열 해석, `Serialize` |
 | `src/approval/fields.rs` | 배열 규칙, `card_template`, `card_sha256`. 이름·제어 문자·16진 검사 함수를 `card.rs`와 함께 쓰도록 공개 범위 조정 |
 | `src/approval/error.rs` | 변형 둘과 코드, 문구 |
+| `src/config.rs` | `ApprovalConfig.actions`. toml에서 만들 때는 빈 값 |
+| `src/exec/store.rs` | 단위 테스트의 `Approval` 값에 새 필드 둘. `bot-guard#5` 구현이 먼저 병합됐을 때만 |
+| `tests/exec_support/mod.rs` | `payload` 함수에 새 필드 둘과 카드 해시. 위와 같은 조건 |
 | `src/approval/tests.rs` | 도우미 payload를 15개 필드로 바꾸고 아래 테스트 추가. `params_값_종류`에서 배열은 통과 쪽으로 옮김 |
-| `tests/common/mod.rs` | 벡터 파일의 `defs`로 `ActionDefs`를 만드는 도우미 |
+| `tests/common/mod.rs` | 벡터 파일의 `defs`로 `cfg().actions`를 채우는 도우미. 실행기 테스트도 이 설정을 씀 |
 | `tests/approval_vectors.rs` | 새 파일 모양, 이름 목록 59개, 카드 정규 표현 비교 |
 | `tests/approval_proptest.rs` | 왕복에 배열과 카드 해시 추가, 임의 `params` 판정에 `CardMismatch` 추가 |
 | `testdata/approval/v2/vectors.json` | 부록으로 교체 |
 | `Cargo.toml`, `Cargo.lock` | `sha2` |
 | `README.md` | 「승인 문서 형식 v2」의 필드 표(15개), 배열 규칙, 검사 순서 12·13, 카드 정규 표현은 이 문서 링크. 「확인한 것과 못 한 것」 갱신 |
 
-- 모두 `bg.v2x.impl`의 touches와 공통 예외(`Cargo.toml`, `Cargo.lock`, `README.md`) 안
+- `bg.v2x.impl`의 touches 밖: `src/config.rs`, `src/exec/store.rs`(테스트 모듈만). 작업 정의가 설계 목록을 따르라고 하므로 위 표가 범위
+- 나머지는 touches와 공통 예외(`Cargo.toml`, `Cargo.lock`, `README.md`) 안
+- `bot-guard#5` 구현과 같은 때 진행됨. 병합 전에 `origin/main`을 합치고 `Approval {`과 payload를 만드는 곳을 다시 찾아 고침
 - `docs/design/tasks/bg-v2.md`는 고치지 않음. 설계 시점 기록
 
 ## 안전장치와 테스트
@@ -278,7 +291,7 @@ CardMismatch                                          // "card_mismatch"
 |---|---|
 | `카드_해시_불일치_거부` | `params` 한 값, 배열 순서, `target`, `bound_sha`, 첨부 해시, `reason`을 하나씩 바꾸고 다시 서명하면 모두 `CardMismatch` |
 | `정의가_다르면_카드_불일치` | 같은 문서를 `description`, `risk`, `revert_kind`, `revert_action`, 파라미터 순서, 파라미터 `kind`가 하나씩 다른 정의로 검증하면 모두 `CardMismatch` |
-| `모르는_정의_버전_거부` | 빈 `ActionDefs`, 버전만 다른 정의에서 `UnknownActionType` |
+| `모르는_정의_버전_거부` | `from_toml_str`가 만든 그대로의 빈 `actions`, 버전만 다른 정의에서 `UnknownActionType` |
 | `액션_정의_규칙` | `ActionDefs::new` 표의 `field`마다 한 가지 위반과 경계 통과 |
 | `params_배열_규칙` | 1개·32개 통과, 0개·33개, 빈 요소, 1024·1025바이트, 제어 문자, 중복. 숫자·`null`·중첩은 `malformed_payload` |
 | `카드_필드_형식` | `card_template` 0·2·`"1"`, `card_sha256` 63자·65자·대문자·빈 문자열 |
