@@ -32,7 +32,7 @@ trap 'exit 1' INT TERM
 rm -rf "$ROOT"
 mkdir -p "$WS" "$RO" "$SECRET"
 (umask 077 && printf '%s' "$FAKE_TOKEN" > "$SECRET/token")
-# 샌드박스는 $RO만 읽는다
+# 샌드박스가 읽는 자리에 MCP 서버와 클라이언트를 둔다
 cp "$BOT_GUARD" "$RO/bot-guard" &&
   cp "$(dirname "$0")/mcp-client.mjs" "$RO/" &&
   cp -R "$MCP_CLIENT_DIR/node_modules" "$RO/node_modules" || exit 1
@@ -96,7 +96,7 @@ policy() { # <파일> <도메인 배열 내용>
   cat > "$1" <<TOML
 version = 1
 [filesystem]
-read = ["$RO"]
+read = ["$RO", "$NODE_BIN"]
 write = ["$WS"]
 [network]
 domains = [$2]
