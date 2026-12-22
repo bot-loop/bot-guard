@@ -1,0 +1,40 @@
+name: sandbox-escape
+on:
+  pull_request:
+    paths:
+      - scripts/sandbox-escape.sh
+      - .github/workflows/sandbox-escape.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  SRT_VERSION: 0.0.84
+  SRT_INTEGRITY: sha512-uwaZWMpoaZ8mqIsbCRwtsTMFi1eXcuKSZryjijvej63jb8y934KE3B9VMIAUZkpQOV2YECVjeJWNJccd5yz0Og==
+jobs:
+  escape:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Linux 의존 도구 설치
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap socat ripgrep
+      - name: Ubuntu 비특권 userns 제한 해제
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: srt 버전 고정 설치와 integrity 확인
+        run: |
+          npm install --prefix "$HOME/.cache/botloop/srt" "@anthropic-ai/sandbox-runtime@$SRT_VERSION"
+          got=$(npm view "@anthropic-ai/sandbox-runtime@$SRT_VERSION" dist.integrity)
+          test "$got" = "$SRT_INTEGRITY"
+      - name: 탈출 시나리오
+        run: SRT_BIN="$HOME/.cache/botloop/srt/node_modules/.bin/srt" scripts/sandbox-escape.sh
