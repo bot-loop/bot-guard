@@ -9,6 +9,7 @@ on:
       - scripts/sandbox-connect.mjs
       - scripts/sandbox-refused.sh
       - scripts/sandbox-syscall.pl
+      - scripts/sandbox-macos.pl
       - src/sandbox/**
       - src/proxy/**
       - src/main.rs
@@ -28,8 +29,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - name: Linux 의존 도구 설치
@@ -52,7 +53,9 @@ jobs:
           test "$got" = "$SRT_INTEGRITY"
       - name: 탈출 시나리오
         run: SRT_BIN="$HOME/.cache/botloop/srt/node_modules/.bin/srt" scripts/sandbox-escape.sh
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
       - name: 런처 빌드
         run: cargo build --locked
       - name: 런처와 프록시 시나리오
@@ -73,8 +76,18 @@ jobs:
           scripts/proxy-sandbox.sh
 
           # 샌드박스를 띄울 수 없는 상태에서 거부하는지 본다. 호스트 설정 변경은 일회용 러너에서만 한다
-          [ "$RUNNER_OS" = Linux ] || exit 0
           not_started="backend_probe: 샌드박스가 뜨지"
+          as_root() {
+            sudo env HOME="$HOME" SRT_PKG="$SRT_PKG" NODE_BIN="$NODE_BIN" BOT_GUARD="$BOT_GUARD" \
+              TEST_ROOT="$HOME/.cache/botloop/refused-root" scripts/sandbox-refused.sh "루트" root_user
+          }
+          if [ "$RUNNER_OS" = macOS ]; then
+            scripts/sandbox-refused.sh "대조" 실행
+            sandbox-exec -p '(version 1)(allow default)' scripts/sandbox-refused.sh "이미 샌드박스 안" "$not_started"
+            as_root
+            scripts/sandbox-refused.sh "되돌린 뒤 대조" 실행
+            exit 0
+          fi
           scripts/sandbox-refused.sh "대조" 실행
           limit=$(sysctl -n user.max_user_namespaces)
           sudo sysctl -w user.max_user_namespaces=0
@@ -88,6 +101,5 @@ jobs:
           rm -r "$bare/node_modules/@anthropic-ai/sandbox-runtime/vendor/seccomp"
           SRT_PKG=$bare/node_modules/@anthropic-ai/sandbox-runtime \
             scripts/sandbox-refused.sh "필터 도구 없음" "backend_probe: 샌드박스가 시스템 호출 필터"
-          sudo env HOME="$HOME" SRT_PKG="$SRT_PKG" NODE_BIN="$NODE_BIN" BOT_GUARD="$BOT_GUARD" \
-            TEST_ROOT="$HOME/.cache/botloop/refused-root" scripts/sandbox-refused.sh "루트" root_user
+          as_root
           scripts/sandbox-refused.sh "되돌린 뒤 대조" 실행

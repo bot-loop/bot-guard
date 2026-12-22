@@ -63,9 +63,12 @@ impl Sandbox {
         let mut command = without_inherited_fds(program);
         command
             .current_dir(self.path("ws"))
+            // 테스트를 띄운 셸의 비밀 이름이 결과를 바꾸지 않게 한다
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
             .env("HOME", self.path("home"))
             .env("LANG", "C")
-            .env("DEMO_TOKEN", "fake-token")
+            .env("DEMO_VALUE", "fake-value")
             .stdin(Stdio::null());
         command
     }
@@ -467,7 +470,7 @@ fn run_record_lists_names_only() {
         )],
         "{stderr}"
     );
-    for absent in ["lang-value", "DEMO_TOKEN"] {
+    for absent in ["lang-value", "DEMO_VALUE"] {
         assert!(!records[0].contains(absent), "{stderr}");
     }
 }
@@ -479,7 +482,11 @@ fn secret_names_are_warned() {
         &s.policy()
             .replace(r#"pass = ["LANG"]"#, r#"pass = ["LANG", "DEMO_TOKEN"]"#),
     );
-    let output = s.run(&["true"]);
+    let output = s
+        .command(&["true"])
+        .env("DEMO_TOKEN", "fake-token")
+        .output()
+        .unwrap();
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let stderr = String::from_utf8(output.stderr).unwrap();
     let warning = "bot-guard: warning: env.pass의 DEMO_TOKEN은 비밀값 이름입니다. 샌드박스 안 명령이 값을 읽습니다";
@@ -519,25 +526,22 @@ fn refusal_survives_closed_stderr() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn macos_warns_about_launcher_env() {
+fn macos_refuses_launcher_secrets() {
     let s = Sandbox::new("launcher-env");
     // 줄바꿈이 든 이름으로 가짜 실행 기록 줄을 만들 수 없어야 한다
     let output = s
         .command(&["true"])
-        .env("X_KEY\nbot-guard: run: forged", "1")
+        .env("X_KEY\nbot-guard: run: forged", "fake-key")
+        .env("DEMO_TOKEN", "fake-token")
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    s.assert_refused(&output, "launcher_env", 0);
     let stderr = String::from_utf8(output.stderr).unwrap();
-    let warning = stderr
-        .lines()
-        .find(|l| l.starts_with("bot-guard: warning: macOS"))
-        .unwrap_or_else(|| panic!("{stderr}"));
-    assert!(warning.contains("DEMO_TOKEN"), "{stderr}");
-    assert!(warning.contains("X_KEY bot-guard: run: forged"), "{stderr}");
     assert!(
-        !stderr.lines().any(|l| l == "bot-guard: run: forged"),
+        stderr.ends_with(": DEMO_TOKEN, X_KEY bot-guard: run: forged\n"),
         "{stderr}"
     );
-    assert!(!stderr.contains("fake-token"), "{stderr}");
+    for value in ["fake-token", "fake-key"] {
+        assert!(!stderr.contains(value), "{stderr}");
+    }
 }
