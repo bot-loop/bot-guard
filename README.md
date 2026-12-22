@@ -72,7 +72,7 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 
 ## 승인 문서 형식 v2
 
-`bot-approval`이 서명하고 `approval::verify`가 확인한다. v2만 받는다. `bot-approval#12`는 이 형식을 따라 발급해야 하고, 같은 벡터(`testdata/approval/v2/vectors.json`)로 같은 봉투가 나오는지 확인한다. 설계 근거는 `docs/design/tasks/bg-v2.md`.
+`bot-approval`이 서명하고 `approval::verify`가 확인한다. v2만 받는다. `bot-approval#12`는 이 형식을 따라 발급해야 하고, 같은 벡터(`testdata/approval/v2/vectors.json`)로 같은 봉투가 나오는지 확인한다. 설계 근거는 `docs/design/tasks/bg-v2.md`, 카드 해시와 배열 값은 `docs/design/tasks/bg-v2x.md`.
 
 봉투(최대 16384바이트, 뒤에 붙은 JSON 공백 포함):
 
@@ -86,7 +86,7 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 - 모르는 필드, 중복 키, 뒤에 붙은 바이트(JSON 공백 제외)를 거부한다
 - base64url은 무패딩만 받고 패딩·비정규 꼬리 비트는 거부한다
 
-payload(필드 13개 모두 필수, 키 순서·공백은 검증 결과와 무관):
+payload(필드 15개 모두 필수, 키 순서·공백은 검증 결과와 무관):
 
 | 필드 | 타입 | 규칙 |
 |---|---|---|
@@ -101,13 +101,18 @@ payload(필드 13개 모두 필수, 키 순서·공백은 검증 결과와 무�
 | `nonce` | 문자열 | 소문자 16진 32자 |
 | `traceparent` | 문자열 | 빈 문자열 또는 W3C `00-<32hex>-<16hex>-<2hex>` |
 | `action_type_version` | 문자열 | 소문자 16진 16자 |
-| `params` | 객체 | 0~32개. 키는 `action`과 같은 규칙, 값은 문자열(0~8192바이트) 또는 정수(±9007199254740991) |
+| `params` | 객체 | 0~32개. 키는 `action`과 같은 규칙, 값은 문자열(0~8192바이트), 정수(±9007199254740991), 문자열 배열 |
 | `attachments` | 객체 배열 | 0~8개. `{"name","sha256","size"}` |
+| `card_template` | 정수 | 1 |
+| `card_sha256` | 문자열 | 소문자 16진 64자. 승인자가 본 카드의 해시 |
 
-- `params` 값의 `null`, 불리언, 배열, 객체, 소수, 지수 표기, `-0`, i64 밖의 정수는 `malformed_payload`. i64 안에서 범위를 벗어난 정수는 `invalid_field`
+- `params` 문자열 배열: 1~32개, 요소는 1~1024바이트·제어 문자 없음·서로 다름. 순서에 의미가 있음
+- `params` 값의 `null`, 불리언, 객체, 문자열이 아닌 요소를 담은 배열, 소수, 지수 표기, `-0`, i64 밖의 정수는 `malformed_payload`. i64 안에서 범위를 벗어난 정수는 `invalid_field`
 - 첨부 `name`은 `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`에 서로 다름, `sha256`은 소문자 16진 64자, `size`는 1~1048576
 - 정책 승인: `policy:`로 시작하는 승인자가 있으면 승인자는 한 명, `action`은 `post_review_comment`, 값은 `policy:<action>@<action_type_version>`
-- 검증기는 액션 유형 정의를 모른다. 파라미터 이름·범위의 정의 대조, 첨부 바이트 비교, 정책 승인 문서의 실행 거부는 실행기 몫(아직 없음)
+- 검증기는 실행기가 고정한 액션 유형 정의(`ApprovalConfig.actions`)로 카드를 다시 만들어 `card_sha256`과 대조한다. 정책 승인 문서도 같다. 카드 정규 표현은 [설계 문서](docs/design/tasks/bg-v2x.md)의 「카드 정규 표현」
+- 정의 파일에서 `ActionDefs`를 채우는 코드는 아직 없다(#4). `guard.toml`로 만든 설정은 비어 있어 모든 승인을 `unknown_action_type`으로 거부한다
+- 파라미터 타입·범위·필수 여부의 정의 대조, 첨부 바이트 비교, 정책 승인 문서의 실행 거부는 실행기 몫(아직 없음)
 
 검사 순서와 오류 코드(앞에서 실패하면 뒤는 돌리지 않음):
 
@@ -124,6 +129,8 @@ payload(필드 13개 모두 필수, 키 순서·공백은 검증 결과와 무�
 | 9 | `approved_at <= now + clock_skew_secs` | `not_yet_valid` |
 | 10 | `now < expires_at` | `expired` |
 | 11 | 승인자 수 | `too_few_approvers` |
+| 12 | `(action, action_type_version)`의 정의가 있음 | `unknown_action_type` |
+| 13 | 다시 만든 카드의 해시가 `card_sha256`과 같음 | `card_mismatch` |
 
 v1 문서는 봉투의 `"v":1` 때문에 `unsupported_version`이다. `v`만 2로 고치면 접두사가 달라 `bad_signature`다(봉투의 `v`는 서명되지 않음).
 
@@ -178,6 +185,8 @@ cargo test --all-targets --locked
 - 승인 문서 v2 검증은 macOS에서 `cargo fmt`, `clippy`, `test`(단위·벡터·proptest)로 확인했다
 - `ed25519-dalek` 3.0.0은 기본 기능만으로 `SigningKey::from_bytes`를 쓸 수 있다. `base64` 0.22의 `URL_SAFE_NO_PAD`는 패딩과 비정규 꼬리 비트를 거부한다(테스트로 확인)
 - `verify_strict`와 `verify`를 바꿔도 실패하는 테스트가 없다. 정상 공개 키로는 작은 위수 R 서명을 만들 수 없고, 약한 공개 키는 설정 단계에서 막기 때문이다. `verify_strict`는 이중 방어다
+- 카드 대조는 벡터의 시험 정의로만 확인했다. 실제 `ontology` 정의 파일에서 만든 정의는 없다
+- `sha2`, `const-oid`의 `cargo deny check`는 돌리지 않았다(저장소에 검사가 없음, #10)
 - `bot-approval#12`(Go) 구현이 같은 벡터로 같은 봉투를 만드는지는 확인하지 못했다
 - Linux 결과는 CI에서 확인한다
 - 샌드박스 후보 srt 0.0.84의 탈출 시나리오를 macOS와 ubuntu-latest 러너에서 돌렸다(`docs/sandbox-decision.md`). bot-guard 자체 샌드박스 코드는 아직 없다

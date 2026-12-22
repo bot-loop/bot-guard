@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use ed25519_dalek::VerifyingKey;
 use serde::Deserialize;
 
-use crate::approval::decode_key_bytes;
+use crate::approval::{ActionDefs, decode_key_bytes};
 
 #[derive(Debug)]
 pub struct GuardConfig {
@@ -18,6 +18,8 @@ pub struct ApprovalConfig {
     pub max_ttl_secs: i64,
     pub clock_skew_secs: i64,
     pub keys: KeyRing,
+    /// 카드를 다시 만들 때 쓰는 고정 정의. `guard.toml`에는 없어 비어 있고, 비어 있으면 모든 승인이 거부된다.
+    pub actions: ActionDefs,
 }
 
 #[derive(Debug)]
@@ -125,6 +127,7 @@ impl TryFrom<RawApprovalConfig> for ApprovalConfig {
             max_ttl_secs: raw.max_ttl_secs,
             clock_skew_secs: raw.clock_skew_secs,
             keys: KeyRing(ring),
+            actions: ActionDefs::default(),
         })
     }
 }
