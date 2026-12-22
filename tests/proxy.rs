@@ -700,11 +700,27 @@ fn calls_over_limit_are_refused() {
     assert_eq!(upstream.requests().len(), 2);
 }
 
+/// 상류는 요청 다섯을 모두 받은 뒤에야 답한다. 한 호출이 상류를 기다리는 동안 다른 호출이
+/// 막히거나 여섯째 요청이 나가면 시간 초과로 실패한다.
 #[test]
 fn concurrent_calls_share_the_limit() {
-    let upstream = Upstream::fixed(ok(b"{}"));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let dir = Dir::new("rate-many");
-    let server = Server::start_with_limits(&dir, &upstream, 1024, 5);
+    dir.token(TOKEN, 0o600);
+    let config = dir.config_with_limits(listener.local_addr().unwrap().port(), 1024, 5);
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for _ in 0..5 {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(stream.read(&mut [0u8; 4096]).unwrap() > 0);
+            held.push(stream);
+        }
+        for mut stream in held {
+            stream.write_all(&ok(b"{}")).unwrap();
+        }
+        std::thread::sleep(2 * WAIT);
+    });
+    let server = Server::spawn(command(&config, "127.0.0.1:0"));
     let mut codes: Vec<u16> = std::thread::scope(|scope| {
         let calls: Vec<_> = (0..12)
             .map(|_| scope.spawn(|| server.call(&allowed()).http))
@@ -713,7 +729,6 @@ fn concurrent_calls_share_the_limit() {
     });
     codes.sort_unstable();
     assert_eq!(codes, [[200; 5].as_slice(), &[429; 7]].concat());
-    assert_eq!(upstream.requests().len(), 5);
 }
 
 #[test]
