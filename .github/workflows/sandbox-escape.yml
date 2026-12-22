@@ -6,11 +6,13 @@ on:
       - .github/workflows/sandbox-escape.yml
       - scripts/sandbox-launcher.sh
       - scripts/proxy-sandbox.sh
+      - scripts/mcp-client.mjs
       - scripts/sandbox-connect.mjs
       - scripts/sandbox-refused.sh
       - scripts/sandbox-syscall.pl
       - src/sandbox/**
       - src/proxy/**
+      - src/mcp.rs
       - src/main.rs
       - Cargo.lock
   workflow_dispatch:
@@ -19,6 +21,8 @@ permissions:
 env:
   SRT_VERSION: 0.0.84
   SRT_INTEGRITY: sha512-uwaZWMpoaZ8mqIsbCRwtsTMFi1eXcuKSZryjijvej63jb8y934KE3B9VMIAUZkpQOV2YECVjeJWNJccd5yz0Og==
+  MCP_CLIENT_VERSION: 2.6.0
+  MCP_CLIENT_INTEGRITY: sha512-I7lOxh0EitQQ8NkzuA7uQ5iF2adnJerxi0TVoLm5ARl7SnlrzpxeO6oH5QjedITWgndGT/j1gJJeUDLbqPOY3A==
 jobs:
   escape:
     runs-on: ${{ matrix.os }}
@@ -50,6 +54,11 @@ jobs:
           npm install --prefix "$HOME/.cache/botloop/srt" "@anthropic-ai/sandbox-runtime@$SRT_VERSION"
           got=$(npm view "@anthropic-ai/sandbox-runtime@$SRT_VERSION" dist.integrity)
           test "$got" = "$SRT_INTEGRITY"
+      - name: MCP 클라이언트 버전 고정 설치와 integrity 확인
+        run: |
+          npm install --prefix "$HOME/.cache/botloop/mcp-client" "@modelcontextprotocol/client@$MCP_CLIENT_VERSION"
+          got=$(npm view "@modelcontextprotocol/client@$MCP_CLIENT_VERSION" dist.integrity)
+          test "$got" = "$MCP_CLIENT_INTEGRITY"
       - name: 탈출 시나리오
         run: SRT_BIN="$HOME/.cache/botloop/srt/node_modules/.bin/srt" scripts/sandbox-escape.sh
       - uses: dtolnay/rust-toolchain@stable
@@ -68,6 +77,7 @@ jobs:
           export SRT_PKG="$HOME/.cache/botloop/srt/node_modules/@anthropic-ai/sandbox-runtime"
           export NODE_BIN="$(node -p 'fs.realpathSync(process.execPath)')"
           export BOT_GUARD="$PWD/target/debug/bot-guard"
+          export MCP_CLIENT_DIR="$HOME/.cache/botloop/mcp-client"
           scripts/sandbox-launcher.sh
           # 같은 단계에 두어 위에서 닫은 디스크립터 상태로 돌린다
           scripts/proxy-sandbox.sh
