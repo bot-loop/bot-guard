@@ -1,0 +1,35 @@
+# cargo deny check 설정. 항목 뜻은 https://embarkstudios.github.io/cargo-deny/checks/cfg.html
+
+# targets를 적지 않아 모든 플랫폼용 의존성을 검사한다
+[graph]
+all-features = true
+
+[licenses]
+# Cargo.lock의 의존성이 쓰는 것만 둔다. 여기에 없는 라이선스는 거부된다
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+include-dev = true
+unused-allowed-license = "deny"
+
+# 취약점 공지는 설정 없이도 오류다. 아래 둘은 기본값이 경고이거나 직접 의존성만 본다
+[advisories]
+unsound = "all"
+yanked = "deny"
+
+[bans]
+multiple-versions = "warn"
+# 버전 없는 path 의존성은 [sources]에 걸리지 않아 여기서 막는다
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

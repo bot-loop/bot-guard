@@ -399,7 +399,7 @@ shasum -a 256 testdata/approval/v2/vectors.json
 - 구현 코드와 단위·proptest 결과. `bg.v2x.impl`에서 확인
 - Linux 결과. 구현 PR의 CI에서 확인
 - 실제 `ontology` 정의 파일에서 만든 `ActionDef`. 정의 파일이 아직 없음
-- `sha2`, `const-oid`의 `cargo deny check`. 이 저장소에 아직 그 검사가 없음(`bot-guard#10`)
+- `sha2`, `const-oid`의 `cargo deny check`. `bot-guard#10`의 CI에서 확인
 - 승인자가 카드를 실제로 읽고 판단하는지. 해시는 보여 준 내용만 증명함
 
 ## 참고한 원문

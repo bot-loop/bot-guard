@@ -38,7 +38,8 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 
 | 경로 | 내용 | 상태 |
 |---|---|---|
-| `.github/workflows/ci.yml` | 이 저장소 CI(ubuntu, macOS) | 있음 |
+| `.github/workflows/ci.yml` | 이 저장소 CI(ubuntu, macOS), 의존성 검사 | 있음 |
+| `deny.toml` | cargo-deny 설정(라이선스, 취약점 공지, 출처, 중복 버전) | 있음 |
 | `src/lib.rs` | 크레이트 루트 | 있음 |
 | `src/approval/` | 승인 문서 해석과 ed25519 검증 | 있음 |
 | `src/config.rs` | `guard.toml`의 `[approval]` 절(공개 키, 승인자 수, 유효 기간) | 있음 |
@@ -346,7 +347,22 @@ public_key = "<base64url 무패딩 32바이트>"
 cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --all-targets --locked
+cargo deny --locked check
 ```
+
+### 의존성 검사
+
+CI의 `deny` job이 cargo-deny 0.22.3으로 `deny.toml`을 검사한다. 실행 파일은 버전과 SHA-256을 `ci.yml`에 고정하고 해시가 다르면 실행 전에 멈춘다.
+
+| 검사 | 실패 | 경고 |
+|---|---|---|
+| 라이선스 | 허용 목록에 없는 라이선스(개발·빌드 의존성 포함), 아무 의존성도 쓰지 않는 허용 항목 | |
+| 취약점 공지 | RustSec의 취약점, 간접 의존성을 포함한 unsound 공지, 직접 의존성의 유지보수 중단 공지, yanked 버전 | |
+| 출처 | crates.io 밖의 레지스트리, git 의존성, 버전 없는 path 의존성 | |
+| 중복 버전 | | 같은 크레이트의 여러 버전(개발 의존성으로만 들어온 것은 제외) |
+
+- 모든 플랫폼용 의존성을 본다. 이 저장소가 빌드하지 않는 Windows용 크레이트의 공지로도 실패할 수 있다
+- 취약점 공지는 새로 나오므로 코드가 그대로여도 다음 실행에서 실패할 수 있다. 먼저 고친 버전으로 올린다. 올릴 버전이 없으면 `[advisories]`의 `ignore`에 `id`, `reason`, `expiry`를 함께 적고 리뷰를 받는다
 
 ## 확인한 것과 못 한 것
 
@@ -354,7 +370,9 @@ cargo test --all-targets --locked
 - `ed25519-dalek` 3.0.0은 기본 기능만으로 `SigningKey::from_bytes`를 쓸 수 있다. `base64` 0.22의 `URL_SAFE_NO_PAD`는 패딩과 비정규 꼬리 비트를 거부한다(테스트로 확인)
 - `verify_strict`와 `verify`를 바꿔도 실패하는 테스트가 없다. 정상 공개 키로는 작은 위수 R 서명을 만들 수 없고, 약한 공개 키는 설정 단계에서 막기 때문이다. `verify_strict`는 이중 방어다
 - 카드 대조는 벡터의 시험 정의로만 확인했다. 실제 `ontology` 정의 파일에서 만든 정의는 없다
-- `sha2`, `const-oid`의 `cargo deny check`는 돌리지 않았다(저장소에 검사가 없음, #10)
+- `cargo deny check`는 CI(x86_64 Linux)에서만 돌렸다. 금지 라이선스, 취약점·unsound 공지, yanked 버전, git·다른 레지스트리·path 의존성을 하나씩 넣으면 실패하는 것을 임시 브랜치에서 확인했다(#10)
+- `deny` job은 PR과 main push에서만 돈다. 그 사이에 나온 취약점 공지는 다음 실행 때 드러난다
+- 버전을 적은 path 의존성은 `cargo deny check`에 걸리지 않는다. 저장소 안에 들어온 코드라 리뷰에서 본다
 - `bot-approval#12`(Go) 구현이 같은 벡터로 같은 봉투를 만드는지는 확인하지 못했다
 - Linux 결과는 CI에서 확인한다
 - 샌드박스 후보 srt 0.0.84의 탈출 시나리오를 macOS와 ubuntu-latest 러너에서 돌렸다(`docs/sandbox-decision.md`)
