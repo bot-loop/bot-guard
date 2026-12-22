@@ -42,7 +42,7 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 | `src/lib.rs` | 크레이트 루트 | 있음 |
 | `src/approval/` | 승인 문서 해석과 ed25519 검증 | 있음 |
 | `src/config.rs` | `guard.toml`의 `[approval]` 절(공개 키, 승인자 수, 유효 기간) | 있음 |
-| `testdata/approval/v1/vectors.json` | `bot-approval#7`과 공유하는 테스트 벡터 | 있음 |
+| `testdata/approval/v2/vectors.json` | `bot-approval#12`와 공유하는 테스트 벡터(원본) | 있음 |
 | `src/executor/` | 허용 목록, 1회 실행 저장소, 핸들러(이슈, PR, promote, IP 차단) | 계획 |
 | `src/sandbox/` | 정책 형식과 OS별 백엔드 | 계획 |
 | `src/proxy/` | 읽기 전용 도구 프록시와 MCP 노출 | 계획 |
@@ -63,27 +63,28 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 
 ## 다른 저장소와 연결
 
-- `bot-approval`: 승인 규칙을 적용하고 승인 문서에 서명한다. 서명 발급과 공개 키 배포는 `bot-loop/bot-approval#7`. bot-approval의 IP 차단 핸들러는 이 저장소로 옮긴다(#20)
+- `bot-approval`: 승인 규칙을 적용하고 승인 문서에 서명한다. 서명 발급과 공개 키 배포는 `bot-loop/bot-approval#12`. bot-approval의 IP 차단 핸들러는 이 저장소로 옮긴다(#20)
 - `bot-record`: 실행 결과를 `schema/bot-record.yaml` 필수 속성을 갖춘 JSON으로 남기고 `reconcile` 기대 목록에 등록한다
 - `deploy-check`, `ops-board`, `work-bot`: 실행기의 동작(promote, 이슈 생성, PR 열기, IP 차단)을 쓴다
 - `ui-qa`, `work-bot`: 샌드박스 런처와 도구 프록시를 쓴다
 
-## 승인 문서 형식 v1
+## 승인 문서 형식 v2
 
-`bot-approval`이 서명하고 `approval::verify`가 확인한다. `bot-approval#7`은 이 형식을 따라 발급해야 하고, 같은 벡터(`testdata/approval/v1/vectors.json`)로 같은 봉투가 나오는지 확인한다.
+`bot-approval`이 서명하고 `approval::verify`가 확인한다. v2만 받는다. `bot-approval#12`는 이 형식을 따라 발급해야 하고, 같은 벡터(`testdata/approval/v2/vectors.json`)로 같은 봉투가 나오는지 확인한다. 설계 근거는 `docs/design/tasks/bg-v2.md`.
 
-봉투(최대 16KiB):
+봉투(최대 16384바이트, 뒤에 붙은 JSON 공백 포함):
 
 ```json
-{"v":1,"key_id":"bot-approval-2027-01","payload":"<base64url 무패딩>","sig":"<base64url 무패딩 64바이트>"}
+{"v":2,"key_id":"bot-approval-2027-01","payload":"<base64url 무패딩>","sig":"<base64url 무패딩 64바이트>"}
 ```
 
-- 서명 대상은 `b"bot-loop/approval/v1\0"` + payload 바이트. 정규화 JSON이 아니라 payload 바이트 그대로에 서명하고, 검증자는 서명을 확인한 뒤에 payload를 해석한다
+- 서명 대상은 `b"bot-loop/approval/v2\0"` + payload 바이트. 정규화 JSON이 아니라 payload 바이트 그대로에 서명하고, 검증자는 서명을 확인한 뒤에 payload를 해석한다
 - 앞의 도메인 접두사는 다른 용도의 ed25519 서명을 승인으로 재사용하지 못하게 한다
-- 봉투와 payload 모두 모르는 필드, 중복 키, 뒤에 붙은 바이트(JSON 공백 제외)를 거부한다
+- 봉투, payload, 첨부 요소는 JSON 객체만 받는다. 필드를 순서대로 담은 배열은 거부한다
+- 모르는 필드, 중복 키, 뒤에 붙은 바이트(JSON 공백 제외)를 거부한다
 - base64url은 무패딩만 받고 패딩·비정규 꼬리 비트는 거부한다
 
-payload(필드 10개 모두 필수, 키 순서·공백은 서명자 자유):
+payload(필드 13개 모두 필수, 키 순서·공백은 검증 결과와 무관):
 
 | 필드 | 타입 | 규칙 |
 |---|---|---|
@@ -92,13 +93,37 @@ payload(필드 10개 모두 필수, 키 순서·공백은 서명자 자유):
 | `target` | 문자열 | 1~1024바이트, 제어 문자 없음 |
 | `reason` | 문자열 | 0~4096바이트 |
 | `bound_sha` | 문자열 | 빈 문자열 또는 소문자 16진 40자·64자 |
-| `approvers` | 문자열 배열 | 1~16개, 각 1~128바이트·제어 문자 없음, 서로 다름 |
+| `approvers` | 문자열 배열 | 1~16개, 각 1~128바이트·제어 문자 없음, 서로 다름. 정책 승인 규칙은 아래 |
 | `approved_at` | 정수 | Unix 초(UTC), 0 초과 |
 | `expires_at` | 정수 | Unix 초, `approved_at` 초과, `approved_at + max_ttl_secs` 이하 |
 | `nonce` | 문자열 | 소문자 16진 32자 |
 | `traceparent` | 문자열 | 빈 문자열 또는 W3C `00-<32hex>-<16hex>-<2hex>` |
+| `action_type_version` | 문자열 | 소문자 16진 16자 |
+| `params` | 객체 | 0~32개. 키는 `action`과 같은 규칙, 값은 문자열(0~8192바이트) 또는 정수(±9007199254740991) |
+| `attachments` | 객체 배열 | 0~8개. `{"name","sha256","size"}` |
 
-검사 순서: 길이 → 봉투 → 버전 → 키 → base64 → `verify_strict` → payload → 필드 → 승인 시각(`approved_at ≤ now + clock_skew_secs`) → 만료(`now < expires_at`) → 승인자 수.
+- `params` 값의 `null`, 불리언, 배열, 객체, 소수, 지수 표기, `-0`, i64 밖의 정수는 `malformed_payload`. i64 안에서 범위를 벗어난 정수는 `invalid_field`
+- 첨부 `name`은 `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`에 서로 다름, `sha256`은 소문자 16진 64자, `size`는 1~1048576
+- 정책 승인: `policy:`로 시작하는 승인자가 있으면 승인자는 한 명, `action`은 `post_review_comment`, 값은 `policy:<action>@<action_type_version>`
+- 검증기는 액션 유형 정의를 모른다. 파라미터 이름·범위의 정의 대조, 첨부 바이트 비교, 정책 승인 문서의 실행 거부는 실행기 몫(아직 없음)
+
+검사 순서와 오류 코드(앞에서 실패하면 뒤는 돌리지 않음):
+
+| 순서 | 검사 | 오류 코드 |
+|---|---|---|
+| 1 | 봉투 길이 | `too_large` |
+| 2 | 봉투 JSON, 모르는 필드, 중복 키 | `malformed_envelope` |
+| 3 | `v == 2` | `unsupported_version` |
+| 4 | `key_id`가 설정에 있음 | `unknown_key` |
+| 5 | `sig` base64와 길이, 이어서 `payload` base64 | `malformed_signature`, `malformed_envelope` |
+| 6 | v2 접두사로 `verify_strict` | `bad_signature` |
+| 7 | payload JSON, 타입, 모르는 필드, 중복 키, i64 밖의 정수 | `malformed_payload` |
+| 8 | 필드 규칙 | `invalid_field` |
+| 9 | `approved_at <= now + clock_skew_secs` | `not_yet_valid` |
+| 10 | `now < expires_at` | `expired` |
+| 11 | 승인자 수 | `too_few_approvers` |
+
+v1 문서는 봉투의 `"v":1` 때문에 `unsupported_version`이다. `v`만 2로 고치면 접두사가 달라 `bad_signature`다(봉투의 `v`는 서명되지 않음).
 
 키 설정(`guard.toml`):
 
@@ -126,10 +151,10 @@ cargo test --all-targets --locked
 
 ## 확인한 것과 못 한 것
 
-- 승인 문서 검증은 macOS에서 `cargo fmt`, `clippy`, `test`(단위·벡터·proptest)로 확인했다
+- 승인 문서 v2 검증은 macOS에서 `cargo fmt`, `clippy`, `test`(단위·벡터·proptest)로 확인했다
 - `ed25519-dalek` 3.0.0은 기본 기능만으로 `SigningKey::from_bytes`를 쓸 수 있다. `base64` 0.22의 `URL_SAFE_NO_PAD`는 패딩과 비정규 꼬리 비트를 거부한다(테스트로 확인)
 - `verify_strict`와 `verify`를 바꿔도 실패하는 테스트가 없다. 정상 공개 키로는 작은 위수 R 서명을 만들 수 없고, 약한 공개 키는 설정 단계에서 막기 때문이다. `verify_strict`는 이중 방어다
-- `bot-approval#7`(Go) 서명이 같은 벡터로 같은 봉투를 만드는지는 확인하지 못했다
+- `bot-approval#12`(Go) 구현이 같은 벡터로 같은 봉투를 만드는지는 확인하지 못했다
 - Linux 결과는 CI에서 확인한다
 - 샌드박스 후보 srt 0.0.84의 탈출 시나리오를 macOS와 ubuntu-latest 러너에서 돌렸다(`docs/sandbox-decision.md`). bot-guard 자체 샌드박스 코드는 아직 없다
 - 실행기(`bot-guard exec`), nonce 1회 실행, 허용 목록은 아직 없다

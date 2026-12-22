@@ -15,7 +15,7 @@ pub(super) struct Envelope {
 }
 
 pub(super) fn parse(bytes: &[u8]) -> Result<Envelope, ApprovalError> {
-    super::parse_json(bytes).map_err(ApprovalError::MalformedEnvelope)
+    super::json::parse(bytes).map_err(ApprovalError::MalformedEnvelope)
 }
 
 /// 무패딩 base64url만 받는다. 패딩과 비정규 꼬리 비트는 거부한다.

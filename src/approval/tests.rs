@@ -16,6 +16,8 @@ const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123
 const APPROVED_AT: i64 = 1_800_000_000;
 const EXPIRES_AT: i64 = APPROVED_AT + 3600;
 const NOW: i64 = APPROVED_AT + 10;
+const VERSION: &str = "0123456789abcdef";
+const SHA256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 fn hex(s: &str) -> [u8; 32] {
     let mut out = [0u8; 32];
@@ -40,7 +42,7 @@ fn cfg_with(min: usize) -> ApprovalConfig {
 
 fn payload_json() -> String {
     format!(
-        r#"{{"proposal_id":"p-1","action":"create_issue","target":"bot-loop/bot-guard","reason":"test","bound_sha":"","approvers":["alice"],"approved_at":{APPROVED_AT},"expires_at":{EXPIRES_AT},"nonce":"00112233445566778899aabbccddeeff","traceparent":""}}"#
+        r#"{{"proposal_id":"p-1","action":"create_issue","target":"bot-loop/bot-guard","reason":"test","bound_sha":"","approvers":["alice"],"approved_at":{APPROVED_AT},"expires_at":{EXPIRES_AT},"nonce":"00112233445566778899aabbccddeeff","traceparent":"","action_type_version":"{VERSION}","params":{{}},"attachments":[]}}"#
     )
 }
 
@@ -65,7 +67,7 @@ fn domain_signed(sk: &SigningKey, payload: &[u8]) -> Vec<u8> {
 /// payload 바이트에 TEST 1 키로 서명한 봉투.
 fn sign(payload: &[u8]) -> Vec<u8> {
     let sig = domain_signed(&signing_key(SK1), payload);
-    envelope_json(1, KEY_ID, payload, &sig).into_bytes()
+    envelope_json(2, KEY_ID, payload, &sig).into_bytes()
 }
 
 fn run(env: &[u8]) -> Result<Verified, ApprovalError> {
@@ -123,7 +125,7 @@ fn 봉투_중복_키() {
     let bad = domain_signed(&signing_key(SK2), payload.as_bytes());
     // 첫 sig는 위조, 두 번째가 유효 서명
     let env = format!(
-        r#"{{"v":1,"key_id":"{KEY_ID}","payload":"{}","sig":"{}","sig":"{}"}}"#,
+        r#"{{"v":2,"key_id":"{KEY_ID}","payload":"{}","sig":"{}","sig":"{}"}}"#,
         B64.encode(&payload),
         B64.encode(bad),
         B64.encode(good)
@@ -155,21 +157,23 @@ fn 봉투_payload_base64_깨짐() {
 }
 
 #[test]
-fn 버전_2() {
+fn 버전_1과_3_거부() {
     let payload = payload_json();
     let sig = domain_signed(&signing_key(SK1), payload.as_bytes());
-    let env = envelope_json(2, KEY_ID, payload.as_bytes(), &sig);
-    assert_eq!(
-        run(env.as_bytes()),
-        Err(ApprovalError::UnsupportedVersion(2))
-    );
+    for v in [1, 3] {
+        let env = envelope_json(v, KEY_ID, payload.as_bytes(), &sig);
+        assert_eq!(
+            run(env.as_bytes()),
+            Err(ApprovalError::UnsupportedVersion(v))
+        );
+    }
 }
 
 #[test]
 fn 모르는_키() {
     let payload = payload_json();
     let sig = domain_signed(&signing_key(SK1), payload.as_bytes());
-    let env = envelope_json(1, "other", payload.as_bytes(), &sig);
+    let env = envelope_json(2, "other", payload.as_bytes(), &sig);
     assert_eq!(
         run(env.as_bytes()),
         Err(ApprovalError::UnknownKey("other".into()))
@@ -232,7 +236,7 @@ fn sig_63바이트() {
     let payload = payload_json();
     let mut sig = domain_signed(&signing_key(SK1), payload.as_bytes());
     sig.pop();
-    let env = envelope_json(1, KEY_ID, payload.as_bytes(), &sig);
+    let env = envelope_json(2, KEY_ID, payload.as_bytes(), &sig);
     assert_eq!(run(env.as_bytes()), Err(ApprovalError::MalformedSignature));
 }
 
@@ -240,7 +244,7 @@ fn sig_63바이트() {
 fn 서명_위조() {
     let payload = payload_json();
     let sig = domain_signed(&signing_key(SK2), payload.as_bytes());
-    let env = envelope_json(1, KEY_ID, payload.as_bytes(), &sig);
+    let env = envelope_json(2, KEY_ID, payload.as_bytes(), &sig);
     assert_eq!(run(env.as_bytes()), Err(ApprovalError::BadSignature));
 }
 
@@ -249,7 +253,7 @@ fn 필드_변조() {
     let payload = payload_json();
     let sig = domain_signed(&signing_key(SK1), payload.as_bytes());
     let tampered = payload.replace("bot-guard", "bot-guarD");
-    let env = envelope_json(1, KEY_ID, tampered.as_bytes(), &sig);
+    let env = envelope_json(2, KEY_ID, tampered.as_bytes(), &sig);
     assert_eq!(run(env.as_bytes()), Err(ApprovalError::BadSignature));
 }
 
@@ -257,7 +261,7 @@ fn 필드_변조() {
 fn 도메인_없이_서명() {
     let payload = payload_json();
     let sig = sign_with(&signing_key(SK1), payload.as_bytes());
-    let env = envelope_json(1, KEY_ID, payload.as_bytes(), &sig);
+    let env = envelope_json(2, KEY_ID, payload.as_bytes(), &sig);
     assert_eq!(run(env.as_bytes()), Err(ApprovalError::BadSignature));
 }
 
@@ -265,7 +269,7 @@ fn 도메인_없이_서명() {
 fn 서명_전에는_payload를_해석하지_않는다() {
     // 해석이 불가능한 payload에 서명이 틀리면 MalformedPayload가 아니라 BadSignature여야 한다.
     let sig = domain_signed(&signing_key(SK2), b"not json");
-    let env = envelope_json(1, KEY_ID, b"not json", &sig);
+    let env = envelope_json(2, KEY_ID, b"not json", &sig);
     assert_eq!(run(env.as_bytes()), Err(ApprovalError::BadSignature));
     // 서명이 맞으면 그때서야 해석 실패가 나온다.
     assert!(matches!(
@@ -464,7 +468,7 @@ fn 오류_코드() {
             ApprovalError::MalformedEnvelope(String::new()),
             "malformed_envelope",
         ),
-        (ApprovalError::UnsupportedVersion(2), "unsupported_version"),
+        (ApprovalError::UnsupportedVersion(1), "unsupported_version"),
         (ApprovalError::UnknownKey(String::new()), "unknown_key"),
         (ApprovalError::MalformedSignature, "malformed_signature"),
         (ApprovalError::BadSignature, "bad_signature"),
@@ -502,4 +506,270 @@ fn 오류_코드() {
         assert_eq!(err.code(), code);
         assert!(!err.to_string().is_empty());
     }
+}
+
+fn malformed_payload(payload: &str) {
+    let got = run_payload(payload);
+    assert!(
+        matches!(got, Err(ApprovalError::MalformedPayload(_))),
+        "{payload}: {got:?}"
+    );
+}
+
+fn with_params(params: &str) -> String {
+    payload_json().replace(r#""params":{}"#, &format!(r#""params":{params}"#))
+}
+
+fn with_attachments(attachments: &str) -> String {
+    payload_json().replace(
+        r#""attachments":[]"#,
+        &format!(r#""attachments":{attachments}"#),
+    )
+}
+
+fn attachment(name: &str, sha256: &str, size: i64) -> String {
+    format!(r#"{{"name":"{name}","sha256":"{sha256}","size":{size}}}"#)
+}
+
+/// `post_review_comment`에 승인자 배열을 넣은 payload.
+fn policy_payload(action: &str, approvers: &str) -> String {
+    payload_json()
+        .replace("create_issue", action)
+        .replace(r#"["alice"]"#, approvers)
+}
+
+#[test]
+fn v1_접두사로_서명한_v2_봉투_거부() {
+    // payload는 v2로 유효하다. 접두사만 옛 것이다.
+    let payload = payload_json();
+    let mut msg = concat!("bot-loop/approval/", "v1\0").as_bytes().to_vec();
+    msg.extend_from_slice(payload.as_bytes());
+    let sig = sign_with(&signing_key(SK1), &msg);
+    let env = envelope_json(2, KEY_ID, payload.as_bytes(), &sig);
+    assert_eq!(run(env.as_bytes()), Err(ApprovalError::BadSignature));
+}
+
+#[test]
+fn 봉투_배열_거부() {
+    let payload = payload_json();
+    let sig = domain_signed(&signing_key(SK1), payload.as_bytes());
+    let env = format!(
+        r#"[2,"{KEY_ID}","{}","{}"]"#,
+        B64.encode(&payload),
+        B64.encode(sig)
+    );
+    assert!(matches!(
+        run(env.as_bytes()),
+        Err(ApprovalError::MalformedEnvelope(_))
+    ));
+}
+
+#[test]
+fn payload_배열_거부() {
+    malformed_payload(&format!(
+        r#"["p-1","create_issue","t","","",["alice"],{APPROVED_AT},{EXPIRES_AT},"00112233445566778899aabbccddeeff","","{VERSION}",{{}},[]]"#
+    ));
+}
+
+#[test]
+fn 첨부_요소_배열_거부() {
+    malformed_payload(&with_attachments(&format!(r#"[["body.md","{SHA256}",3]]"#)));
+}
+
+#[test]
+fn 첨부_모르는_필드() {
+    let item = attachment("body.md", SHA256, 3).replacen('{', r#"{"path":"/x","#, 1);
+    malformed_payload(&with_attachments(&format!("[{item}]")));
+}
+
+#[test]
+fn 첨부_필드_누락과_중복_키() {
+    malformed_payload(&with_attachments(&format!(
+        r#"[{{"name":"body.md","sha256":"{SHA256}"}}]"#
+    )));
+    let item = attachment("body.md", SHA256, 3).replacen('{', r#"{"size":1,"#, 1);
+    malformed_payload(&with_attachments(&format!("[{item}]")));
+}
+
+#[test]
+fn payload_13개_필드_하나씩_누락() {
+    let full: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&payload_json()).unwrap();
+    assert_eq!(full.len(), 13);
+    for field in full.keys() {
+        let mut p = full.clone();
+        p.remove(field);
+        malformed_payload(&serde_json::Value::Object(p).to_string());
+    }
+}
+
+#[test]
+fn 봉투_길이_경계() {
+    let mut env = sign(payload_json().as_bytes());
+    env.resize(MAX_ENVELOPE_BYTES, b' ');
+    assert!(run(&env).is_ok());
+    env.push(b' ');
+    assert_eq!(
+        run(&env),
+        Err(ApprovalError::TooLarge {
+            len: MAX_ENVELOPE_BYTES + 1
+        })
+    );
+}
+
+#[test]
+fn action_type_version_형식() {
+    for bad in [
+        "0123456789abcde",
+        "0123456789abcdef0",
+        "0123456789ABCDEF",
+        "",
+    ] {
+        let p = payload_json().replace(VERSION, bad);
+        field_err(&p, "action_type_version", "format");
+    }
+}
+
+#[test]
+fn params_값_종류() {
+    let v = run_payload(&with_params(r#"{"title":"t","count":-3}"#)).unwrap();
+    assert_eq!(v.approval.params["title"], ParamValue::Text("t".into()));
+    assert_eq!(v.approval.params["count"], ParamValue::Int(-3));
+    for bad in ["null", "true", r#"["a"]"#, r#"{"b":1}"#] {
+        malformed_payload(&with_params(&format!(r#"{{"a":{bad}}}"#)));
+    }
+    for bad in ["null", "[]", r#""a""#] {
+        malformed_payload(&with_params(bad));
+    }
+}
+
+#[test]
+fn params_정수_범위() {
+    for n in ["9007199254740991", "-9007199254740991"] {
+        let v = run_payload(&with_params(&format!(r#"{{"n":{n}}}"#))).unwrap();
+        assert_eq!(v.approval.params["n"], ParamValue::Int(n.parse().unwrap()));
+    }
+    for n in ["9007199254740992", "-9007199254740992"] {
+        field_err(
+            &with_params(&format!(r#"{{"n":{n}}}"#)),
+            "params",
+            "int_range",
+        );
+    }
+    for n in ["1.0", "1e3", "-0", "9223372036854775808"] {
+        malformed_payload(&with_params(&format!(r#"{{"n":{n}}}"#)));
+    }
+}
+
+#[test]
+fn params_중복_키() {
+    malformed_payload(&with_params(r#"{"a":1,"a":2}"#));
+}
+
+#[test]
+fn params_이름과_개수() {
+    let many = |n: usize| {
+        let body: Vec<String> = (0..n).map(|i| format!(r#""k{i}":1"#)).collect();
+        with_params(&format!("{{{}}}", body.join(",")))
+    };
+    assert!(run_payload(&many(32)).is_ok());
+    field_err(&many(33), "params", "count");
+    for name in ["", "A", "1a", "a-b"] {
+        field_err(
+            &with_params(&format!(r#"{{"{name}":1}}"#)),
+            "params",
+            "name",
+        );
+    }
+    let long = "a".repeat(65);
+    field_err(
+        &with_params(&format!(r#"{{"{long}":1}}"#)),
+        "params",
+        "name",
+    );
+}
+
+#[test]
+fn params_문자열_경계() {
+    let text = |s: &str| with_params(&format!(r#"{{"s":"{s}"}}"#));
+    assert!(run_payload(&text(&"a".repeat(8192))).is_ok());
+    field_err(&text(&"a".repeat(8193)), "params", "length");
+    let v = run_payload(&text(r"\n\u0001")).unwrap();
+    assert_eq!(v.approval.params["s"], ParamValue::Text("\n\u{1}".into()));
+}
+
+#[test]
+fn 첨부_규칙() {
+    let one = |name: &str, sha: &str, size: i64| {
+        with_attachments(&format!("[{}]", attachment(name, sha, size)))
+    };
+    let many = |n: usize| {
+        let items: Vec<String> = (0..n)
+            .map(|i| attachment(&format!("f{i}"), SHA256, 1))
+            .collect();
+        with_attachments(&format!("[{}]", items.join(",")))
+    };
+    for size in [1, MAX_ATTACHMENT_BYTES] {
+        let v = run_payload(&one("body.md", SHA256, size)).unwrap();
+        assert_eq!(
+            v.approval.attachments,
+            vec![Attachment {
+                name: "body.md".into(),
+                sha256: SHA256.into(),
+                size
+            }]
+        );
+    }
+    assert!(run_payload(&many(8)).is_ok());
+    field_err(&many(9), "attachments", "count");
+    assert!(run_payload(&one(&"a".repeat(128), SHA256, 1)).is_ok());
+    for name in ["", "../a", ".a", "a/b", "-a", &"a".repeat(129)] {
+        field_err(&one(name, SHA256, 1), "attachments", "name");
+    }
+    let dup = attachment("a", SHA256, 1);
+    field_err(
+        &with_attachments(&format!("[{dup},{dup}]")),
+        "attachments",
+        "duplicate",
+    );
+    for sha in [&SHA256[1..], &SHA256.to_uppercase()] {
+        field_err(&one("a", sha, 1), "attachments", "sha256");
+    }
+    for size in [0, -1, MAX_ATTACHMENT_BYTES + 1] {
+        field_err(&one("a", SHA256, size), "attachments", "size");
+    }
+}
+
+#[test]
+fn 정책_승인_규칙() {
+    let good = format!(r#""policy:post_review_comment@{VERSION}""#);
+    let p = policy_payload("post_review_comment", &format!("[{good}]"));
+    assert!(run_payload(&p).is_ok());
+    assert_eq!(
+        verify(&sign(p.as_bytes()), &cfg_with(2), NOW),
+        Err(ApprovalError::TooFewApprovers { got: 1, need: 2 })
+    );
+    for approvers in [
+        r#"["policy:post_review_comment@fedcba9876543210"]"#.to_string(),
+        format!(r#"[{good},"alice"]"#),
+        format!(r#"["alice",{good}]"#),
+        r#"["policy:"]"#.to_string(),
+        r#"["policy:post_review_comment"]"#.to_string(),
+    ] {
+        field_err(
+            &policy_payload("post_review_comment", &approvers),
+            "approvers",
+            "policy",
+        );
+    }
+}
+
+#[test]
+fn 정책_승인_금지_액션() {
+    let approvers = format!(r#"["policy:create_issue@{VERSION}"]"#);
+    field_err(
+        &policy_payload("create_issue", &approvers),
+        "approvers",
+        "policy",
+    );
 }
