@@ -28,7 +28,7 @@ use crate::sandbox::{self, Refusal};
 use crate::token::Token;
 use call::{Proxy, Timeouts};
 use config::Config;
-use http::{Conn, Failure};
+use http::{Conn, Failure, Inbound};
 
 const MAX_CONNECTIONS: usize = 16;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
@@ -187,7 +187,8 @@ fn accept<S: Conn + Send + 'static>(
             } else {
                 let deadline = Instant::now() + REQUEST_DEADLINE;
                 match http::read_request(&mut stream, host.as_deref(), deadline) {
-                    Ok(body) => proxy.call(&body),
+                    Ok(Inbound::Call(body)) => proxy.call(&body),
+                    Ok(Inbound::Tools) => proxy.tools(),
                     Err(failure) => failure.reply(),
                 }
             };
