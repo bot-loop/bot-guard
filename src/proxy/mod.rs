@@ -8,7 +8,6 @@ pub mod config;
 mod http;
 mod limit;
 mod record;
-mod token;
 
 use std::ffi::OsStr;
 use std::net::{Ipv4Addr, TcpListener};
@@ -26,10 +25,10 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
 use crate::sandbox::{self, Refusal};
+use crate::token::Token;
 use call::{Proxy, Timeouts};
 use config::Config;
 use http::{Conn, Failure, Inbound};
-use token::Token;
 
 const MAX_CONNECTIONS: usize = 16;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
@@ -207,7 +206,7 @@ fn log(line: &str) {
 }
 
 #[cfg(test)]
-fn test_dir(name: &str) -> PathBuf {
+pub(crate) fn test_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("bg-proxy-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir

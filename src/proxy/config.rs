@@ -499,7 +499,7 @@ fn is_name(name: &str) -> bool {
 }
 
 /// `https://<호스트>[:포트]` 또는 `http://127.0.0.1:<포트>`.
-fn is_base_url(url: &str) -> bool {
+pub(crate) fn is_base_url(url: &str) -> bool {
     let port_ok = |port: &str| {
         !port.starts_with('0')
             && port.bytes().all(|b| b.is_ascii_digit())

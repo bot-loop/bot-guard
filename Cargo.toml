@@ -24,3 +24,5 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 proptest = "1"
+tokio = { version = "=1.55.0", features = ["rt-multi-thread"] }
+wiremock = "=0.6.5"

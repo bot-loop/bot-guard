@@ -1,4 +1,4 @@
-//! 읽기 토큰 파일. 값은 `Authorization` 헤더를 만들 때와 유출 검사에만 쓴다.
+//! 토큰 파일. 프록시의 읽기 토큰과 실행기의 변경 토큰이 같은 규칙을 쓴다. 값은 `Authorization` 헤더를 만들 때와 유출 검사에만 쓴다.
 
 use std::io::Read;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -9,7 +9,7 @@ use rustix::fs::OFlags;
 const MIN_BYTES: usize = 16;
 const MAX_BYTES: usize = 4096;
 
-pub(super) struct Token(String);
+pub(crate) struct Token(String);
 
 impl std::fmt::Debug for Token {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -19,7 +19,7 @@ impl std::fmt::Debug for Token {
 
 impl Token {
     /// 거부 이유는 고정 문자열이라 파일 내용이나 경로가 섞이지 않는다.
-    pub(super) fn read(path: &Path) -> Result<Token, &'static str> {
+    pub(crate) fn read(path: &Path) -> Result<Token, &'static str> {
         // FIFO를 열다 멈추지 않게 NONBLOCK으로 열고, 연 파일의 종류와 권한을 본다
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -49,11 +49,11 @@ impl Token {
         }
     }
 
-    pub(super) fn bearer(&self) -> String {
+    pub(crate) fn bearer(&self) -> String {
         format!("Bearer {}", self.0)
     }
 
-    pub(super) fn appears_in(&self, bytes: &[u8]) -> bool {
+    pub(crate) fn appears_in(&self, bytes: &[u8]) -> bool {
         bytes.windows(self.0.len()).any(|w| w == self.0.as_bytes())
     }
 }

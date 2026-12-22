@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use bot_guard::actions::ActionTypes;
 use bot_guard::config::{ApprovalConfig, ExecConfig, GuardConfig};
-use bot_guard::exec::handlers::Handler;
+use bot_guard::exec::handlers::{self, Handler};
 use bot_guard::exec::{Allowlist, Executor, Now, Refusal, RunError, State};
 use exec_support::*;
 use serde_json::{Value, json};
@@ -207,12 +207,72 @@ fn failed_rule_reports_validation_id() {
     assert_refused(&setup, DEFS, payload, "validation:public_only");
 }
 
+fn create_issue(container: &str) -> Value {
+    json!({
+        "proposal_id": "p-1", "action": "create_issue", "target": container, "reason": "test",
+        "bound_sha": "", "approvers": ["alice"],
+        "approved_at": APPROVED_AT, "expires_at": APPROVED_AT + 1800,
+        "nonce": nonce('a'), "traceparent": "", "action_type_version": "6aa4853a8d67f1db",
+        "params": {
+            "tracker": "github", "container": container, "title": "제목",
+            "body": "body.md", "dedupe_key": "k", "evidence": "alert:1",
+        },
+        "attachments": [{"name": "body.md", "sha256": "0".repeat(64), "size": 1}],
+        "card_template": 1,
+    })
+}
+
+/// 저장소는 `targets`와 `config.issue_containers`에 모두 있어야 한다.
+#[test]
+fn issue_container_outside_list_is_refused() {
+    let types = || ActionTypes::pinned().unwrap();
+    for (container, code) in [
+        ("example-org/other", "target_not_listed"),
+        ("example-org/listed-only", "target_not_listed"),
+        ("example-org/target-only", "validation:container_allowed"),
+        // 목록을 모두 지난 승인은 첨부 확인에서 멈춘다
+        ("example-org/both", "attachments_unavailable"),
+    ] {
+        let (approval, exec) = config(
+            r#"
+[[exec.allow]]
+action = "create_issue"
+version = "6aa4853a8d67f1db"
+targets = ["example-org/both", "example-org/target-only"]
+approvals = 1
+
+[exec.lists]
+issue_containers = ["example-org/both", "example-org/listed-only"]
+issue_labels = []
+"#,
+        );
+        let dir = TempDir::new();
+        let fake = Fake::new(&dir.0);
+        let executor = Executor::open(
+            &fake.db(),
+            approval,
+            Box::new(allowlist(types(), &exec, "create_issue", &fake)),
+            Box::new(fake.clone()),
+            Box::new(|| NOW),
+        )
+        .unwrap();
+        let setup = Setup {
+            _dir: dir,
+            fake,
+            executor,
+        };
+        assert_refused(&setup, DEFS, create_issue(container), code);
+    }
+}
+
 #[test]
 fn example_config_loads() {
     let cfg = GuardConfig::from_toml_str(EXAMPLE).unwrap();
-    let dir = TempDir::new();
-    let fake = Fake::new(&dir.0);
     let exec = cfg.exec.unwrap();
-    assert_eq!(exec.allow.len(), 1);
-    allowlist(ActionTypes::pinned().unwrap(), &exec, "create_issue", &fake);
+    let written = EXAMPLE.matches("\n[[exec.allow]]\n").count();
+    assert!(written > 0);
+    assert_eq!(exec.allow.len(), written);
+    let now: Now = Arc::new(|| NOW);
+    let built = handlers::build(&exec, &now);
+    Allowlist::new(ActionTypes::pinned().unwrap(), &exec, built, now).unwrap();
 }

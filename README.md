@@ -41,16 +41,18 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 | `.github/workflows/ci.yml` | 이 저장소 CI(ubuntu, macOS), 의존성 검사 | 있음 |
 | `deny.toml` | cargo-deny 설정(라이선스, 취약점 공지, 출처, 중복 버전) | 있음 |
 | `src/lib.rs` | 크레이트 루트 | 있음 |
+| `src/token.rs` | 토큰 파일 읽기. 프록시와 실행기가 함께 씀 | 있음 |
 | `src/approval/` | 승인 문서 해석과 ed25519 검증 | 있음 |
-| `src/config.rs` | `guard.toml`의 `[approval]` 절(공개 키, 승인자 수, 유효 기간)과 `[exec]` 절(허용 목록) | 있음 |
+| `src/config.rs` | `guard.toml`의 `[approval]` 절(공개 키, 승인자 수, 유효 기간)과 `[exec]` 절(허용 목록, GitHub 핸들러) | 있음 |
 | `src/actions/` | 고정한 `ontology` 액션 정의 해석, 파라미터 검사, `execute` 단계 규칙, CIDR | 있음 |
 | `defs/` | 고정한 `ontology` 커밋과 거기서 만든 `actions.json` | 있음 |
 | `scripts/pins.sh` | `defs/actions.json`, `testdata/bot-record/span-keys.json` 생성과 대조(`--check`) | 있음 |
 | `testdata/bot-record/` | 고정한 `bot-record` 커밋과 그 스키마의 속성 이름 | 있음 |
 | `testdata/approval/v2/vectors.json` | `bot-approval#12`와 공유하는 테스트 벡터(원본) | 있음 |
-| `src/exec/` | 승인 1회 실행 저장소, 재시작 처리, 허용 목록(`allow.rs`), 공통 기록(`record.rs`), 핸들러 trait | 있음 |
+| `src/exec/` | 승인 1회 실행 저장소, 재시작 처리, 허용 목록(`allow.rs`), 공통 기록(`record.rs`), HTTP 클라이언트와 오류 분류(`http.rs`) | 있음 |
 | `migrations/` | 실행 저장소 SQLite 스키마 | 있음 |
-| `src/exec/handlers/` | 핸들러(이슈, PR, promote, IP 차단) | 계획 |
+| `src/exec/handlers/` | 핸들러 trait, 이슈 생성(`create_issue.rs`), PR 열기(`open_pr.rs`). 이름 목록은 `handlers.txt` | 있음 |
+| `src/exec/handlers/` | promote, 음소거, IP 차단 핸들러 | 계획 |
 | `src/sandbox/`, `src/main.rs` | `bot-guard run`, 정책 해석과 검사, srt 백엔드 | 있음 |
 | `testdata/sandbox/` | 정책 예시, 테스트용 가짜 srt | 있음 |
 | `scripts/sandbox-escape.sh` | srt를 직접 부르는 탈출 시험 | 있음 |
@@ -246,7 +248,7 @@ max = 9007199254740991
 | `body_bytes` | 호출자에게 주는 본문의 바이트. JSON으로 감싸기 전 UTF-8 길이 | 1024~1048576 |
 | `calls_per_minute` | 어느 60초 동안이든 프록시 프로세스 하나가 상류로 보내는 요청 수 | 1~600 |
 
-토큰 파일:
+토큰 파일(프록시의 읽기 토큰과 실행기의 변경 토큰이 같은 규칙):
 
 - 일반 파일(심볼릭 링크는 따라감), 그룹 쓰기와 다른 사용자 권한 없음(`mode & 0o027 == 0`). 내용은 16~4096바이트 `[A-Za-z0-9._-]`와 끝 줄바꿈 하나까지
 - 호출마다 다시 읽어 교체한 토큰이 재시작 없이 쓰임
@@ -481,6 +483,47 @@ public_key = "<base64url 무패딩 32바이트>"
 
 - 되읽기는 허용 목록을 보지 않음. 허용 목록에서 뺀 버전도 이미 실행한 건은 정의와 핸들러가 남아 있으면 확정함
 
+### GitHub 핸들러
+
+`create_issue`와 `open_pr`이 있다. 계약은 `docs/design/v0.1-executor.md`의 #7 절. `open_pr`은 `ontology`에 정의가 없어 아직 허용 목록에 적을 수 없다.
+
+```toml
+[exec.github]
+base_url = "https://api.github.com"
+login = "example-bot"
+token_file = "/run/bot-guard/github-write-token"
+
+[[exec.open_pr]]
+repo = "example-org/example-repo"
+base = "main"
+paths = ["docs/", "README.md"]
+```
+
+| 키 | 규칙 |
+|---|---|
+| `github.base_url` | `https://<호스트>[:포트]` 또는 `http://127.0.0.1:<포트>` |
+| `github.login` | 토큰의 계정. 앱이면 끝에 `[bot]`. 되읽은 작성자와 대소문자까지 비교 |
+| `github.token_file` | 절대 경로. 내용과 권한은 「도구 프록시」의 토큰 파일 규칙. 호출마다 다시 읽음 |
+| `open_pr` | 0~64개. `(repo, base)`가 겹치지 않음 |
+| `open_pr.paths` | 1~64개. `/`로 끝나면 그 아래 전부, 아니면 파일 하나 |
+
+- `exec.github`가 없으면 두 핸들러를 만들지 않음. 허용 목록에 적은 액션의 핸들러가 없으면 `handler_missing`
+- `open_pr`이 바꾸는 경로는 `[A-Za-z0-9._/-]` 255바이트 이하. `.`으로 시작하는 조각(`.github/` 등)과 `CODEOWNERS`는 `paths`와 관계없이 거부
+- `changes` 첨부는 공백 없는 `{"files":[{"path":"...","content":"..."}]}`. 파일 1~20개를 경로 순으로 적고 내용은 파일 전체. 삭제, 이름 바꾸기, 실행 권한, 심볼릭 링크는 표현할 수 없음
+- 두 핸들러는 본문 끝에 `<!-- bot-guard proposal_id=<값> -->`를 붙이고 되읽을 때 이 표식으로 찾음. 작성자, 제목, 본문 해시(이슈는 라벨, PR은 기준 브랜치와 첫 커밋의 파일 내용까지)가 승인 내용과 다르면 실패로 기록함
+- 되읽기가 다르다고 판정해도 만든 이슈나 PR은 남음. 사람이 닫음. PR 열기만 실패하면 `bot-guard/<해시 32자>` 브랜치가 남음
+
+토큰은 저장소를 고른 fine-grained 토큰을 쓴다.
+
+| 액션 | 권한 |
+|---|---|
+| `create_issue` | Issues 쓰기 |
+| `open_pr` | Contents 쓰기, Pull requests 쓰기 |
+
+- 코드에는 PR을 합치거나 기존 브랜치를 고치는 호출이 없음. Contents 쓰기 토큰 자체는 [PR을 합칠 수 있으므로](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens) 대상 저장소의 ruleset(기본 브랜치 직접 push 금지, 리뷰 필수, 봇 계정 예외 없음)이 필요함(#9)
+
+첨부가 있는 승인은 첨부 바이트를 확인하는 길이 생길 때까지(#25) `attachments_unavailable`로 거부한다. 두 액션 모두 본문이 첨부라 그 전에는 실행되지 않는다.
+
 ### 액션 정의 고정
 
 - `defs/ontology-commits.txt`에 `ontology` main의 커밋을 한 줄에 하나 적고 `sh scripts/pins.sh`로 `defs/actions.json`을 만듦. 손으로 고치지 않음
@@ -490,7 +533,7 @@ public_key = "<base64url 무패딩 32바이트>"
 
 ## 승인 1회 실행
 
-`exec::Executor`가 승인 하나를 SQLite에 선점한 뒤에만 바깥 시스템을 부른다. 계약은 `docs/design/tasks/bg-5.md`. 운영용 핸들러와 `bot-guard exec` 명령은 아직 없다.
+`exec::Executor`가 승인 하나를 SQLite에 선점한 뒤에만 바깥 시스템을 부른다. 계약은 `docs/design/tasks/bg-5.md`. `bot-guard exec` 명령은 아직 없다(#25).
 
 | 상태 | 뜻 | `bot.execution_status` |
 |---|---|---|
@@ -582,8 +625,10 @@ CI의 `deny` job이 cargo-deny 0.22.3으로 `deny.toml`을 검사한다. 실행 
 - macOS 키체인 항목을 읽을 수 있는지 확인하지 못했다(#13). 확인 전까지 macOS 키체인에 변경 토큰을 두지 않는다
 - 실제 에이전트(모델 호출 포함) 실행은 확인하지 못했다(#15)
 - 승인 1회 실행과 재시작 처리는 macOS에서 시험용 핸들러로 확인했다. 프로세스를 `abort`로 죽인 뒤 다시 여는 시험이며, 전원 차단 뒤 커밋이 남는지는 확인하지 못했다(SQLite의 `synchronous=EXTRA`, `fullfsync` 문서에 기댐)
-- 실제 GitHub·게이트웨이 되읽기와 대상별 `settle_secs`는 확인하지 못했다. 핸들러 이슈에서 정한다
-- 허용 목록은 시험용 핸들러로 확인했다. 운영용 핸들러와 실행기 명령(`bot-guard exec`)은 아직 없다
+- GitHub 핸들러는 127.0.0.1의 mock 서버로만 확인했다. 실제 토큰으로 이슈와 PR을 만드는 것, GitHub의 읽기 지연에 `settle_secs`(이슈 120초, PR 300초)가 맞는지는 확인하지 못했다(#9의 토큰이 필요함)
+- GitHub가 이슈와 PR 본문을 바이트 그대로 돌려주는지 확인하지 못했다. 다르면 정상 실행이 `readback_mismatch`(`body`)가 된다. 제목과 본문 길이의 실제 상한도 확인하지 못했다. 넘으면 422라 적용되지 않은 것으로 기록한다
+- 게이트웨이 되읽기는 확인하지 못했다. 핸들러 이슈에서 정한다
+- 허용 목록은 시험용 핸들러로 확인했다. 실행기 명령(`bot-guard exec`)은 아직 없다
 - 규칙 판정이 `ontology`의 Go 구현과 같은지는 확인하지 못했다. 공용 벡터가 아직 없다(`ontology#31`, `ontology#32`). 특수 대역 표와 금지 시간대의 모양은 이 저장소의 설계 문서에서 정한 값이다
 - 공통 기록은 시험용 핸들러로 만든 27줄을 `bot-record` 8c893a0의 `botrecord-emit`에 넣어 형식 검사를 통과하는 것을 확인했다. 받는 서버가 없는 상태였다. 실제 Collector와 Langfuse까지 보낸 결과, 일일 대사와 맞는지는 확인하지 못했다. 기록을 보내는 쪽은 아직 연결하지 않았다
 - `bot-approval`이 `bind_sha: none`인 액션의 `bound_sha`를 비우는지는 확인하지 못했다. 비우지 않으면 `bound_sha_unexpected`로 거부된다

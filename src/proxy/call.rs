@@ -12,7 +12,7 @@ use super::http::{Failure, Reply};
 use super::limit::RateLimit;
 use super::log;
 use super::record::{self, ResultStatus};
-use super::token::Token;
+use crate::token::Token;
 
 const MAX_UPSTREAM_BYTES: u64 = 1_048_576;
 const USER_AGENT: &str = concat!("bot-guard/", env!("CARGO_PKG_VERSION"));
