@@ -1,0 +1,11 @@
+[package]
+name = "bot-guard"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+description = "승인된 동작만 실행하는 실행기, 에이전트 샌드박스 런처, 읽기 전용 도구 프록시"
+repository = "https://github.com/bot-loop/bot-guard"
+publish = false
+
+[dependencies]
