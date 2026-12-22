@@ -538,7 +538,7 @@ fn parse_domains(entries: &[String]) -> Result<Vec<(String, u16)>, Refusal> {
     Ok(out)
 }
 
-/// 이름만 보고 비밀값으로 여긴다. 경고에만 쓴다.
+/// 이름만 보고 비밀값으로 여긴다. 경고와 macOS의 런처 환경 거부에 쓴다.
 pub(super) fn looks_secret(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     ["TOKEN", "KEY", "SECRET"]
@@ -1006,6 +1006,23 @@ mod tests {
                 env: &|_| Some("v".into()),
             });
             assert_eq!(refused(result), "path_credential", "{home:?}");
+        }
+    }
+
+    #[test]
+    fn keychain_directory_is_refused() {
+        let f = Fixture::new("keychain");
+        std::fs::create_dir_all(f.root.join("home/Library/Keychains/id")).unwrap();
+        for path in [
+            "home/Library",
+            "home/Library/Keychains",
+            "home/Library/Keychains/id",
+        ] {
+            assert_eq!(
+                refused(f.resolve(&[path], &[])),
+                "path_credential",
+                "{path}"
+            );
         }
     }
 

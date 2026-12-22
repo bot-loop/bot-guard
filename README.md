@@ -59,7 +59,8 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 | `scripts/sandbox-connect.mjs` | 프록시에 호스트 바이트를 그대로 보내는 시험용 클라이언트 | 있음 |
 | `scripts/sandbox-launcher.sh` | 실제 srt로 런처의 격리 확인 | 있음 |
 | `scripts/sandbox-refused.sh` | 샌드박스를 띄울 수 없는 상태에서 런처가 거부하는지 확인 | 있음 |
-| `scripts/sandbox-syscall.pl` | 시스템 호출을 번호로 부르는 탈출 시험용 프로그램 | 있음 |
+| `scripts/sandbox-syscall.pl` | 시스템 호출을 번호로 부르는 탈출 시험용 프로그램(Linux) | 있음 |
+| `scripts/sandbox-macos.pl` | 유닉스 소켓, UDP, DNS, 환경 변수, 새 세션 탈출 시험용 프로그램(macOS) | 있음 |
 | `src/proxy/` | 읽기 전용 도구 프록시(`bot-guard proxy`) | 있음 |
 | `src/mcp.rs` | 도구 프록시를 부르는 stdio MCP 서버(`bot-guard mcp`) | 있음 |
 | `testdata/proxy/` | 프록시 설정 예시. 가장 작은 `proxy.toml`, GitHub 도구 아홉 개를 둔 `github.toml` | 있음 |
@@ -100,8 +101,15 @@ bot-guard run --policy <파일> -- <명령> [인자...]
 - 표준 입력은 파이프나 `/dev/null`로 준다. 명령이 새 프로세스 그룹에서 돌아 터미널 입력을 받지 못한다
 - 명령을 띄우기 전에 읽기, 쓰기, 루프백 접속이 막히는지 확인한다. 허용 목록이 비어도 같다. Linux에서는 srt가 거는 seccomp 필터 2개가 늘었는지도 본다
 - 루트로 부르면 `root_user`로 거부한다
+- macOS에서 런처 환경에 이름에 `TOKEN`, `KEY`, `SECRET`이 든 변수가 있고 `env.pass`에 없으면 `launcher_env`로 거부한다. 샌드박스 안 명령이 런처의 환경 변수를 읽기 때문이다. `env -u <이름>`으로 지우고 부른다. `KEYTIMEOUT`처럼 비밀이 아닌 이름도 거부되고 `DB_PASSWORD`처럼 세 단어가 없는 이름은 통과한다
 - `network.domains`에 `github.com`, `githubusercontent.com`과 그 하위 도메인을 적으면 `policy_domain`으로 거부한다. GitHub 조회는 도구 프록시를 거친다. 프록시가 부르는 경로는 「도구 프록시」의 허용 표에 있는 것뿐이다
-- 계약 전체(값 규칙, 호스트 검사, 거부 코드)는 설계 문서 [bg-11](docs/design/tasks/bg-11.md), [bg-14](docs/design/tasks/bg-14.md)
+- 계약 전체(값 규칙, 호스트 검사, 거부 코드)는 설계 문서 [bg-11](docs/design/tasks/bg-11.md), [bg-12](docs/design/tasks/bg-12.md), [bg-13](docs/design/tasks/bg-13.md), [bg-14](docs/design/tasks/bg-14.md)
+
+macOS에서 지킬 것.
+
+- 비밀값을 환경 변수로 가진 프로세스와 에이전트를 같은 OS 사용자로 돌리지 않는다. 런처는 자기 환경만 거부하고 다른 프로세스의 환경 변수를 읽는 것은 막지 못한다
+- 정책의 `read`에 키체인 파일이 든 폴더를 넣지 않는다. 홈의 `Library/Keychains`는 `path_credential`로 거부되지만 다른 위치의 키체인은 런처가 모른다
+- 명령이 남긴 프로세스가 런처 종료 뒤에도 `write` 폴더를 고칠 수 있다. 결과물은 다른 곳에 복사한 뒤 확인한다
 
 운영 Linux 호스트의 전제.
 
@@ -136,7 +144,7 @@ bot-guard: run: {"v":1,"env":["CLAUDE_CODE_TMPDIR","LANG","PATH","TMPDIR"],"doma
 - `run:` 줄은 명령을 띄우기 직전의 실행 기록이다. 넘긴 환경 변수 이름과 허용 도메인만 적고 값과 명령 인자는 적지 않는다. srt가 샌드박스 안에서 더하는 변수는 없다
 - 명령도 표준 오류를 함께 쓰므로 처음 나온 `run:` 줄만 런처의 기록이다
 - 기록을 쓰지 못하면 `record_io`로 거부한다. 호출자가 표준 오류를 `/dev/null`로 보내거나 닫으면 기록이 사라지고 런처는 알 수 없다. 보관은 부르는 쪽이 한다
-- `env.pass`에 이름에 `TOKEN`, `KEY`, `SECRET`이 든 변수가 있으면 `warning:` 줄을 남기고 실행한다. macOS는 런처 환경에 남은 비밀 이름도 경고한다
+- `env.pass`에 이름에 `TOKEN`, `KEY`, `SECRET`이 든 변수가 있으면 `warning:` 줄을 남기고 실행한다
 
 정책 파일(`testdata/sandbox/policy.toml`). 모든 필드가 필수이고 모르는 필드는 거부한다.
 
@@ -612,8 +620,8 @@ CI의 `deny` job이 cargo-deny 0.22.3으로 `deny.toml`을 검사한다. 실행 
 - `scripts/sandbox-launcher.sh`를 macOS arm64와 Ubuntu 24.04 arm64 가상 머신에서 돌렸다. x86_64 Linux는 CI에서 확인한다. 실제 운영 호스트와 다른 배포판은 확인하지 못했다
 - Ubuntu의 AppArmor 사용자 네임스페이스 제한이 켜져 있으면 `backend_probe`로 거부한다. 운영 호스트의 전제는 「샌드박스 런처」에 적었고 호스트 설정은 #2에서 정한다
 - `io_uring`, `setns`, 마운트 호출과 커널 취약점을 쓰는 탈출은 시험하지 않았다. 컨테이너 안에서의 실행도 확인하지 못했다
-- macOS에서는 샌드박스 안 명령이 같은 사용자 프로세스의 환경 변수 값을 읽는다. 런처는 경고만 하고 막지 못한다(#13). 변경 토큰을 환경 변수로 가진 프로세스와 에이전트를 같은 사용자로 돌리지 않는다
-- UDP·ICMP 접속, DNS 질의를 통한 유출, 허용 도메인 안의 유출(도메인 프런팅)은 막는지 확인하지 않았다
+- macOS에서는 샌드박스 안 명령이 같은 사용자 프로세스의 환경 변수 값을 읽는다. 런처 자신의 환경은 `launcher_env`로 거부하고 다른 프로세스는 막지 못한다. 이 사실은 `scripts/sandbox-launcher.sh`의 「한계」 시나리오로 고정했다(#13)
+- UDP 접속과 DNS 질의는 macOS에서 막히는 것을 확인했다. Linux의 UDP·DNS, 두 OS의 ICMP, 허용 도메인 안의 유출(도메인 프런팅)은 막는지 확인하지 않았다
 - `cargo test`는 가짜 srt를 쓴다. 통과해도 격리를 확인한 것이 아니다
 - 도구 프록시는 macOS에서 시험용 상류로 `cargo test`와 `scripts/proxy-sandbox.sh`(srt 0.0.84)를 확인했다. Linux는 CI에서 확인한다. 실제 읽기 토큰으로 하는 GitHub 조회, GitHub Enterprise Server의 경로와 `Content-Type`, 온톨로지 API는 확인하지 못했다
 - `body_bytes`와 `calls_per_minute`의 알맞은 값은 정하지 못했다. 실제 에이전트의 호출 기록이 있어야 한다. 온톨로지 응답에서 결과 없음의 모양도 API가 없어 `empty` 판정에 넣지 못했다
@@ -621,8 +629,9 @@ CI의 `deny` job이 cargo-deny 0.22.3으로 `deny.toml`을 검사한다. 실행 
 - 프록시의 기록 줄을 읽어 `bot-record`로 보내는 쪽은 아직 없다(bot-runtime#27)
 - 프록시의 유출 검사는 자기 토큰의 원문만 찾는다. 상류가 다른 모양으로 바꿔 돌려주거나 본문에 든 다른 비밀값은 걸리지 않는다. 허용 저장소 목록에 넣은 저장소의 파일은 모두 읽힌다
 - 런처가 SIGKILL로 죽으면 명령이 남는다. 감독 프로세스가 cgroup이나 컨테이너 단위로 끝내야 한다
-- macOS에서 명령이 새 세션을 만들어 프로세스 그룹을 벗어나는 경우의 정리는 확인하지 못했다
-- macOS 키체인 항목을 읽을 수 있는지 확인하지 못했다(#13). 확인 전까지 macOS 키체인에 변경 토큰을 두지 않는다
+- macOS에서 새 세션을 만들어 프로세스 그룹을 벗어난 프로세스는 런처가 끝난 뒤에도 남는다. 파일 제한은 그대로 걸려 있어 밖에는 쓰지 못한다. 감독 프로세스가 사용자 단위로 끝내야 한다
+- macOS의 파일 키체인은 파일이 허용 경로 밖이면 항목이 읽히지 않는다(시험용 키체인으로 확인). 데이터 보호 키체인(iCloud 키체인 포함)과 `/Library/Keychains`를 `read`로 연 경우는 확인하지 못했다. 확인 전까지 macOS 키체인에 변경 토큰을 두지 않는다
+- macOS에서 Apple Events와 `open`으로 다른 앱에 일을 시키는 경로, Intel Mac은 확인하지 못했다
 - 실제 에이전트(모델 호출 포함) 실행은 확인하지 못했다(#15)
 - 승인 1회 실행과 재시작 처리는 macOS에서 시험용 핸들러로 확인했다. 프로세스를 `abort`로 죽인 뒤 다시 여는 시험이며, 전원 차단 뒤 커밋이 남는지는 확인하지 못했다(SQLite의 `synchronous=EXTRA`, `fullfsync` 문서에 기댐)
 - GitHub 핸들러는 127.0.0.1의 mock 서버로만 확인했다. 실제 토큰으로 이슈와 PR을 만드는 것, GitHub의 읽기 지연에 `settle_secs`(이슈 120초, PR 300초)가 맞는지는 확인하지 못했다(#9의 토큰이 필요함)
