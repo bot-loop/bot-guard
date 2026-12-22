@@ -63,6 +63,9 @@ upstream_port=$(cat "$ROOT/upstream.port")
 
 cat > "$ROOT/proxy.toml" <<TOML
 version = 1
+[limits]
+body_bytes = 49152
+calls_per_minute = 60
 [upstreams.up]
 base_url = "http://127.0.0.1:$upstream_port"
 token_file = "$SECRET/token"

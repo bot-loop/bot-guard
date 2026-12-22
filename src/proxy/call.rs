@@ -1,6 +1,7 @@
-//! 도구 호출 하나. 도구 찾기, 인자 검사, 토큰 읽기, 상류 호출, 유출 검사, 로그.
+//! 도구 호출 하나. 도구 찾기, 인자 검사, 토큰 읽기, 호출 수 확인, 상류 호출, 유출 검사, 자르기, 기록.
 
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -8,7 +9,9 @@ use serde_json::{Map, Value};
 use super::allow;
 use super::config::{Config, Tool};
 use super::http::{Failure, Reply};
+use super::limit::RateLimit;
 use super::log;
+use super::record::{self, ResultStatus};
 use super::token::Token;
 
 const MAX_UPSTREAM_BYTES: u64 = 1_048_576;
@@ -22,6 +25,7 @@ pub(super) struct Timeouts {
 pub(super) struct Proxy {
     config: Config,
     agent: ureq::Agent,
+    limit: Mutex<RateLimit>,
 }
 
 #[derive(Deserialize)]
@@ -35,7 +39,34 @@ struct Request {
 struct Record<'a> {
     tool: &'a str,
     status: Option<u16>,
+    upstream_bytes: Option<usize>,
     token: Option<Token>,
+}
+
+/// 유출 검사를 거친 상류 본문과 호출자에게 줄 앞부분의 길이.
+struct Fetched {
+    text: String,
+    keep: usize,
+}
+
+impl Fetched {
+    fn reply(&self) -> Reply {
+        let mut body = serde_json::json!({ "ok": true, "body": &self.text[..self.keep] });
+        if self.keep < self.text.len() {
+            body["truncated"] = serde_json::json!({ "total_bytes": self.text.len() });
+        }
+        Reply {
+            http: 200,
+            body: body.to_string().into_bytes(),
+        }
+    }
+
+    fn status(&self) -> ResultStatus {
+        match self.text.trim() {
+            "" | "[]" => ResultStatus::Empty,
+            _ => ResultStatus::Ok,
+        }
+    }
 }
 
 impl Proxy {
@@ -50,43 +81,49 @@ impl Proxy {
             .timeout_global(Some(timeouts.total))
             .build()
             .new_agent();
-        Proxy { config, agent }
+        let limit = Mutex::new(RateLimit::new(config.limits.calls_per_minute));
+        Proxy {
+            config,
+            agent,
+            limit,
+        }
     }
 
     pub(super) fn call(&self, request: &[u8]) -> Reply {
+        let start = SystemTime::now();
         let started = Instant::now();
         let mut record = Record {
             tool: "-",
             status: None,
+            upstream_bytes: None,
             token: None,
         };
-        let (mut reply, mut result) = match self.perform(request, &mut record) {
-            Ok(body) => {
-                let body = serde_json::json!({ "ok": true, "body": body });
-                let reply = Reply {
-                    http: 200,
-                    body: body.to_string().into_bytes(),
-                };
-                (reply, "ok")
-            }
-            Err(failure) => (failure.reply(), failure.code()),
+        let (mut reply, mut result, mut result_status) = match self.perform(request, &mut record) {
+            Ok(fetched) => (fetched.reply(), "ok", fetched.status()),
+            Err(failure) => (failure.reply(), failure.code(), ResultStatus::Error),
         };
         // 성공과 오류가 모두 지나는 한 곳에서, 보낼 바이트를 다 만든 뒤에 본다
         if record.token.is_some_and(|t| t.appears_in(&reply.body)) {
             reply = Failure::ResponseWithheld.reply();
             result = Failure::ResponseWithheld.code();
+            result_status = ResultStatus::Error;
         }
+        let took = started.elapsed();
         let status = record.status.map_or("-".to_owned(), |s| s.to_string());
+        let upstream_bytes = record
+            .upstream_bytes
+            .map_or("-".to_owned(), |n| n.to_string());
         log(&format!(
-            "call tool={} result={result} status={status} bytes={} ms={}",
+            "call tool={} result={result} status={status} bytes={} ms={} upstream_bytes={upstream_bytes} span={}",
             record.tool,
             reply.body.len(),
-            started.elapsed().as_millis()
+            took.as_millis(),
+            record::span(record.tool, start, took, result_status)
         ));
         reply
     }
 
-    fn perform<'a>(&'a self, request: &[u8], record: &mut Record<'a>) -> Result<String, Failure> {
+    fn perform<'a>(&'a self, request: &[u8], record: &mut Record<'a>) -> Result<Fetched, Failure> {
         // serde는 배열도 구조체로 해석하므로 객체인지 먼저 본다
         if !request.trim_ascii_start().starts_with(b"{") {
             return Err(Failure::BadRequest);
@@ -101,7 +138,21 @@ impl Proxy {
         let upstream = self.config.upstream(tool);
         let token = Token::read(&upstream.token_file).map_err(|_| Failure::TokenUnavailable)?;
         let token = record.token.insert(token);
-        self.get(tool, &path, token, &mut record.status)
+        // 상류를 기다리는 동안 잠금을 쥐지 않게 이 문장에서 놓는다
+        self.limit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take(Instant::now())
+            .map_err(Failure::RateLimited)?;
+        let body = self.get(tool, &path, token, &mut record.status)?;
+        record.upstream_bytes = Some(body.len());
+        let text = String::from_utf8(body).map_err(|_| Failure::UpstreamNotText)?;
+        // 자른 뒤에만 찾으면 잘린 자리에 걸친 토큰의 앞부분이 나간다
+        if token.appears_in(text.as_bytes()) {
+            return Err(Failure::ResponseWithheld);
+        }
+        let keep = text.floor_char_boundary(self.config.limits.body_bytes);
+        Ok(Fetched { text, keep })
     }
 
     /// 상류로 나가는 유일한 요청. 에이전트가 보낸 헤더는 넘기지 않는다.
@@ -111,7 +162,7 @@ impl Proxy {
         path: &str,
         token: &Token,
         status: &mut Option<u16>,
-    ) -> Result<String, Failure> {
+    ) -> Result<Vec<u8>, Failure> {
         let upstream = self.config.upstream(tool);
         // ureq의 오류 문자열에는 주소가 들어 있어 종류만 옮긴다
         let failure = |error: ureq::Error| match error {
@@ -151,13 +202,12 @@ impl Proxy {
         if response.headers().contains_key("content-encoding") {
             return Err(Failure::UpstreamNotText);
         }
-        let body = response
+        response
             .body_mut()
             .with_config()
             .limit(MAX_UPSTREAM_BYTES)
             .read_to_vec()
-            .map_err(failure)?;
-        String::from_utf8(body).map_err(|_| Failure::UpstreamNotText)
+            .map_err(failure)
     }
 }
 
@@ -187,7 +237,8 @@ mod tests {
                 std::thread::sleep(Duration::from_secs(5));
             });
             let config = format!(
-                "version = 1\n[upstreams.a]\nbase_url = \"http://127.0.0.1:{port}\"\n\
+                "version = 1\n[limits]\nbody_bytes = 1024\ncalls_per_minute = 1\n\
+                 [upstreams.a]\nbase_url = \"http://127.0.0.1:{port}\"\n\
                  token_file = \"{}\"\naccept = \"a/b\"\n\
                  [[tools]]\nname = \"t\"\nupstream = \"a\"\npath = \"/v1/queries/x\"\nargs = {{}}\n",
                 token.display()
