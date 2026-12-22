@@ -55,7 +55,7 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 | `scripts/sandbox-refused.sh` | 샌드박스를 띄울 수 없는 상태에서 런처가 거부하는지 확인 | 있음 |
 | `scripts/sandbox-syscall.pl` | 시스템 호출을 번호로 부르는 탈출 시험용 프로그램 | 있음 |
 | `src/proxy/` | 읽기 전용 도구 프록시(`bot-guard proxy`). MCP 노출은 #19 | 있음 |
-| `testdata/proxy/` | 프록시 설정 예시 | 있음 |
+| `testdata/proxy/` | 프록시 설정 예시. 가장 작은 `proxy.toml`, GitHub 도구 아홉 개를 둔 `github.toml` | 있음 |
 | `scripts/proxy-sandbox.sh` | 실제 srt 안에서 프록시에만 닿는지 확인 | 있음 |
 | `guard.toml.example` | 동작 허용 목록 예시 | 계획 |
 | `docs/decisions/` | 샌드박스 방식 결정 등 | 계획 |
@@ -92,7 +92,7 @@ bot-guard run --policy <파일> -- <명령> [인자...]
 - 표준 입력은 파이프나 `/dev/null`로 준다. 명령이 새 프로세스 그룹에서 돌아 터미널 입력을 받지 못한다
 - 명령을 띄우기 전에 읽기, 쓰기, 루프백 접속이 막히는지 확인한다. 허용 목록이 비어도 같다. Linux에서는 srt가 거는 seccomp 필터 2개가 늘었는지도 본다
 - 루트로 부르면 `root_user`로 거부한다
-- `network.domains`에 `github.com`, `githubusercontent.com`과 그 하위 도메인을 적으면 `policy_domain`으로 거부한다. GitHub 조회는 도구 프록시를 거친다(프록시는 아직 없음)
+- `network.domains`에 `github.com`, `githubusercontent.com`과 그 하위 도메인을 적으면 `policy_domain`으로 거부한다. GitHub 조회는 도구 프록시를 거친다. 프록시가 부르는 경로는 「도구 프록시」의 허용 표에 있는 것뿐이다
 - 계약 전체(값 규칙, 호스트 검사, 거부 코드)는 설계 문서 [bg-11](docs/design/tasks/bg-11.md), [bg-14](docs/design/tasks/bg-14.md)
 
 운영 Linux 호스트의 전제.
@@ -168,9 +168,9 @@ bot-guard proxy --config <파일> --listen <unix 소켓 절대 경로 또는 127
 - 도구 이름과 인자를 받아 설정에 적힌 GET 요청 하나로 바꿔 실행. 설정에 없는 도구, 규칙에 맞지 않는 인자는 상류에 보내기 전에 거부
 - 준비가 끝나면 표준 오류에 `bot-guard: proxy: listening <주소>`. 시작 거부는 종료 코드 125, SIGTERM·SIGINT는 143·130
 - 유닉스 소켓 권한은 0660. TCP는 `127.0.0.1`만 받음
-- 계약 전체(값 규칙, 응답 판정, 시작 거부 코드)는 [설계 문서](docs/design/tasks/bg-16.md)
+- 요청 형식, 응답 판정, 시작 거부 코드는 [bg-16](docs/design/tasks/bg-16.md), 허용 표와 대조 규칙은 [v0.3 설계](docs/design/v0.3-proxy.md)의 #17 절
 
-설정 파일(`testdata/proxy/proxy.toml`). 모든 필드가 필수이고 모르는 필드는 거부한다. 저장소에는 시험용 예시만 있고 기본 도구는 없다(#17).
+설정 파일(`testdata/proxy/proxy.toml`). 모든 필드가 필수이고 모르는 필드는 거부한다. 저장소에는 예시만 있고 기본 도구는 없다. 이슈·PR·파일 조회 도구를 모은 예시는 `testdata/proxy/github.toml`.
 
 ```toml
 version = 1
@@ -200,12 +200,37 @@ max = 9007199254740991
 | `one_of` | `values`에 있는 문자열 |
 | `integer` | `min` 이상 `max` 이하 정수 |
 | `segment` | 1~128바이트 `[A-Za-z0-9._-]`, `.`와 `..` 제외 |
+| `file_path` | 1~1024바이트. `/`로 나눈 조각이 모두 `segment` 규칙을 지킴. 앞뒤 `/`와 `//` 거부 |
+
+`path`에 적을 수 있는 경로는 `src/proxy/allow.rs`의 표에 있는 것뿐이다. 표에 없으면 `config_tool`로 시작을 거부하고, 행을 더하려면 코드를 고쳐 리뷰를 거친다.
+
+| 템플릿 | 받는 쿼리 키 |
+|---|---|
+| `/repos/{repo}/issues/{number}` | 없음 |
+| `/repos/{repo}/issues/{number}/comments` | `per_page`, `page` |
+| `/repos/{repo}/pulls/{number}` | 없음 |
+| `/repos/{repo}/pulls/{number}/files` | `per_page`, `page` |
+| `/repos/{repo}/pulls/{number}/comments` | `per_page`, `page` |
+| `/repos/{repo}/pulls/{number}/reviews` | `per_page`, `page` |
+| `/repos/{repo}/contents/{path}` | `ref` |
+| `/repos/{repo}/git/trees/{ref}` | `recursive` |
+| `/v1/queries/<질의 이름>` | `^[a-z][a-z0-9_]{0,31}$`인 키 |
+
+- 검색(`/search/*`), GraphQL, 온톨로지 자유 질의는 저장소 허용 목록을 우회하므로 표에 없음
+- `{repo}`는 `one_of`만 받고 이 `values`가 허용 저장소 목록. 값은 `소유자/저장소`이고 대소문자를 구분함. `{number}`는 `min`이 1 이상인 `integer`, `{path}`는 `file_path`나 `one_of`, `{ref}`는 `segment`나 `one_of`
+- 쿼리는 `path = "/repos/{repo}/pulls/{number}/files?per_page=30&page={page}"`처럼 적음. 값은 글자이거나 값 전체가 `{인자}`(`integer`, `segment`, `one_of`)
+- 질의 이름은 설정에 글자로 적음(`^[a-z][a-z0-9-]{0,63}$`). 에이전트가 고르지 못함
+- GitHub Enterprise Server는 `/repos/` 앞에 `/api/v3`를 붙임
+- 보내기 직전에 완성한 경로와 쿼리를 표와 다시 대조함. 인코딩(`%`), `..`, `//`가 있으면 고치지 않고 `bad_args`로 거부
+- `/`가 든 브랜치 이름과 공백·한글·`[`·`@`·`~`가 든 파일 경로는 읽지 못함. 브랜치는 커밋 SHA로 대신함
+
+`accept`는 상류마다 하나라서 같은 `base_url`과 `token_file`을 쓰는 상류를 응답 형식마다 둔다(`github.toml`의 `github`, `github_raw`, `github_diff`). `contents` 도구의 상류는 `application/vnd.github.raw+json`이어야 한다. 비공개 저장소의 폴더를 조회하면 응답의 `download_url`에 다른 토큰이 들어 있어, 파일 원문이 아닌 응답은 본문을 버리고 `upstream_not_file`로 거부한다. 폴더 내용은 `git/trees`로 읽는다.
 
 토큰 파일:
 
 - 일반 파일(심볼릭 링크는 따라감), 그룹 쓰기와 다른 사용자 권한 없음(`mode & 0o027 == 0`). 내용은 16~4096바이트 `[A-Za-z0-9._-]`와 끝 줄바꿈 하나까지
 - 호출마다 다시 읽어 교체한 토큰이 재시작 없이 쓰임
-- 발급할 때 읽기 전용 권한인지 확인. 프록시는 확인하지 못함
+- 발급할 때 읽기 전용 권한인지 확인. 프록시는 확인하지 못함. GitHub 도구에 필요한 권한은 Metadata, Contents, Issues, Pull requests의 읽기
 - 프록시는 에이전트와 다른 OS 사용자로 띄움. 코드로 강제하지 않음
 - 샌드박스 정책의 `read`·`write` 아래에 두지 않음. 런처는 토큰 위치를 몰라 확인하지 못함
 
@@ -229,7 +254,7 @@ curl --noproxy '' -H 'Content-Type: application/json' \
 | 404, 405 | `not_found`, `method_not_allowed` |
 | 408, 415 | `request_timeout`, `unsupported_media_type` |
 | 413, 431 | `request_too_large` |
-| 502 | `upstream_redirect`, `upstream_status`, `upstream_not_text`, `upstream_too_large`, `upstream_unreachable`, `response_withheld` |
+| 502 | `upstream_redirect`, `upstream_status`, `upstream_not_file`, `upstream_not_text`, `upstream_too_large`, `upstream_unreachable`, `response_withheld` |
 | 503, 504 | `busy`, `token_unavailable`, `upstream_timeout` |
 
 샌드박스에서 닿는 방법:
@@ -382,8 +407,8 @@ CI의 `deny` job이 cargo-deny 0.22.3으로 `deny.toml`을 검사한다. 실행 
 - macOS에서는 샌드박스 안 명령이 같은 사용자 프로세스의 환경 변수 값을 읽는다. 런처는 경고만 하고 막지 못한다(#13). 변경 토큰을 환경 변수로 가진 프로세스와 에이전트를 같은 사용자로 돌리지 않는다
 - UDP·ICMP 접속, DNS 질의를 통한 유출, 허용 도메인 안의 유출(도메인 프런팅)은 막는지 확인하지 않았다
 - `cargo test`는 가짜 srt를 쓴다. 통과해도 격리를 확인한 것이 아니다
-- 도구 프록시는 macOS에서 시험용 상류로 `cargo test`와 `scripts/proxy-sandbox.sh`(srt 0.0.84)를 확인했다. Linux는 CI에서 확인한다. 실제 읽기 토큰으로 하는 GitHub 조회는 확인하지 못했다
-- 프록시의 유출 검사는 자기 토큰의 원문만 찾는다. 상류가 다른 모양으로 바꿔 돌려주거나 본문에 든 다른 비밀값은 걸리지 않는다
+- 도구 프록시는 macOS에서 시험용 상류로 `cargo test`와 `scripts/proxy-sandbox.sh`(srt 0.0.84)를 확인했다. Linux는 CI에서 확인한다. 실제 읽기 토큰으로 하는 GitHub 조회, GitHub Enterprise Server의 경로와 `Content-Type`, 온톨로지 API는 확인하지 못했다
+- 프록시의 유출 검사는 자기 토큰의 원문만 찾는다. 상류가 다른 모양으로 바꿔 돌려주거나 본문에 든 다른 비밀값은 걸리지 않는다. 허용 저장소 목록에 넣은 저장소의 파일은 모두 읽힌다
 - 런처가 SIGKILL로 죽으면 명령이 남는다. 감독 프로세스가 cgroup이나 컨테이너 단위로 끝내야 한다
 - macOS에서 명령이 새 세션을 만들어 프로세스 그룹을 벗어나는 경우의 정리는 확인하지 못했다
 - macOS 키체인 항목을 읽을 수 있는지 확인하지 못했다(#13). 확인 전까지 macOS 키체인에 변경 토큰을 두지 않는다

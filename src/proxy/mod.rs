@@ -1,6 +1,7 @@
 //! 읽기 전용 도구 프록시. 도구 이름과 인자를 설정에 적힌 GET 요청 하나로 바꿔 실행한다.
 //! 읽기 토큰은 이 프로세스만 읽는다. 계약은 `docs/design/tasks/bg-16.md`.
 
+mod allow;
 mod call;
 pub mod config;
 mod http;

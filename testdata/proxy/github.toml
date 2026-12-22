@@ -1,0 +1,102 @@
+version = 1
+
+[upstreams.github]
+base_url = "https://api.github.com"
+token_file = "/run/bot-guard/github-read-token"
+accept = "application/vnd.github+json"
+
+[upstreams.github_raw]
+base_url = "https://api.github.com"
+token_file = "/run/bot-guard/github-read-token"
+accept = "application/vnd.github.raw+json"
+
+[upstreams.github_diff]
+base_url = "https://api.github.com"
+token_file = "/run/bot-guard/github-read-token"
+accept = "application/vnd.github.diff"
+
+[[tools]]
+name = "read_issue"
+upstream = "github"
+path = "/repos/{repo}/issues/{number}"
+
+[tools.args]
+repo = { kind = "one_of", values = ["example-org/example-repo"] }
+number = { kind = "integer", min = 1, max = 9007199254740991 }
+
+[[tools]]
+name = "read_issue_comments"
+upstream = "github"
+path = "/repos/{repo}/issues/{number}/comments?per_page=30&page={page}"
+
+[tools.args]
+repo = { kind = "one_of", values = ["example-org/example-repo"] }
+number = { kind = "integer", min = 1, max = 9007199254740991 }
+page = { kind = "integer", min = 1, max = 100 }
+
+[[tools]]
+name = "read_pull_request"
+upstream = "github"
+path = "/repos/{repo}/pulls/{number}"
+
+[tools.args]
+repo = { kind = "one_of", values = ["example-org/example-repo"] }
+number = { kind = "integer", min = 1, max = 9007199254740991 }
+
+[[tools]]
+name = "read_pull_request_diff"
+upstream = "github_diff"
+path = "/repos/{repo}/pulls/{number}"
+
+[tools.args]
+repo = { kind = "one_of", values = ["example-org/example-repo"] }
+number = { kind = "integer", min = 1, max = 9007199254740991 }
+
+[[tools]]
+name = "read_pull_request_files"
+upstream = "github"
+path = "/repos/{repo}/pulls/{number}/files?per_page=30&page={page}"
+
+[tools.args]
+repo = { kind = "one_of", values = ["example-org/example-repo"] }
+number = { kind = "integer", min = 1, max = 9007199254740991 }
+page = { kind = "integer", min = 1, max = 100 }
+
+[[tools]]
+name = "read_pull_request_comments"
+upstream = "github"
+path = "/repos/{repo}/pulls/{number}/comments?per_page=30&page={page}"
+
+[tools.args]
+repo = { kind = "one_of", values = ["example-org/example-repo"] }
+number = { kind = "integer", min = 1, max = 9007199254740991 }
+page = { kind = "integer", min = 1, max = 100 }
+
+[[tools]]
+name = "read_pull_request_reviews"
+upstream = "github"
+path = "/repos/{repo}/pulls/{number}/reviews?per_page=30&page={page}"
+
+[tools.args]
+repo = { kind = "one_of", values = ["example-org/example-repo"] }
+number = { kind = "integer", min = 1, max = 9007199254740991 }
+page = { kind = "integer", min = 1, max = 100 }
+
+[[tools]]
+name = "read_file"
+upstream = "github_raw"
+path = "/repos/{repo}/contents/{path}?ref={ref}"
+
+[tools.args]
+repo = { kind = "one_of", values = ["example-org/example-repo"] }
+path = { kind = "file_path" }
+ref = { kind = "segment" }
+
+[[tools]]
+name = "list_files"
+upstream = "github"
+path = "/repos/{repo}/git/trees/{ref}?recursive=1"
+
+[tools.args]
+repo = { kind = "one_of", values = ["example-org/example-repo"] }
+ref = { kind = "segment" }

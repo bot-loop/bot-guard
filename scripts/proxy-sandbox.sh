@@ -70,7 +70,7 @@ accept = "text/plain"
 [[tools]]
 name = "get_item"
 upstream = "up"
-path = "/items/{number}"
+path = "/v1/queries/item?number={number}"
 [tools.args.number]
 kind = "integer"
 min = 1

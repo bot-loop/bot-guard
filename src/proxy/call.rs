@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use super::config::{Config, Upstream};
+use super::allow;
+use super::config::{Config, Tool};
 use super::http::{Failure, Reply};
 use super::log;
 use super::token::Token;
@@ -100,17 +101,18 @@ impl Proxy {
         let upstream = self.config.upstream(tool);
         let token = Token::read(&upstream.token_file).map_err(|_| Failure::TokenUnavailable)?;
         let token = record.token.insert(token);
-        self.get(upstream, &path, token, &mut record.status)
+        self.get(tool, &path, token, &mut record.status)
     }
 
     /// 상류로 나가는 유일한 요청. 에이전트가 보낸 헤더는 넘기지 않는다.
     fn get(
         &self,
-        upstream: &Upstream,
+        tool: &Tool,
         path: &str,
         token: &Token,
         status: &mut Option<u16>,
     ) -> Result<String, Failure> {
+        let upstream = self.config.upstream(tool);
         // ureq의 오류 문자열에는 주소가 들어 있어 종류만 옮긴다
         let failure = |error: ureq::Error| match error {
             ureq::Error::Timeout(_) => Failure::UpstreamTimeout,
@@ -133,6 +135,17 @@ impl Proxy {
         }
         if code != 200 {
             return Err(Failure::UpstreamStatus(code));
+        }
+        if tool.endpoint.raw_only {
+            let media = response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.split(';').next())
+                .map(str::trim);
+            if media != Some(allow::RAW) {
+                return Err(Failure::UpstreamNotFile);
+            }
         }
         // 압축된 본문은 유출 검사를 거칠 수 없다
         if response.headers().contains_key("content-encoding") {
@@ -176,7 +189,7 @@ mod tests {
             let config = format!(
                 "version = 1\n[upstreams.a]\nbase_url = \"http://127.0.0.1:{port}\"\n\
                  token_file = \"{}\"\naccept = \"a/b\"\n\
-                 [[tools]]\nname = \"t\"\nupstream = \"a\"\npath = \"/x\"\nargs = {{}}\n",
+                 [[tools]]\nname = \"t\"\nupstream = \"a\"\npath = \"/v1/queries/x\"\nargs = {{}}\n",
                 token.display()
             );
             let proxy = Proxy::new(

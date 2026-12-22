@@ -7,9 +7,11 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use super::allow::{self, Endpoint, is_segment};
 use crate::sandbox::Refusal;
 
 const MAX_CONFIG_BYTES: usize = 65536;
+const MAX_FILE_PATH_BYTES: usize = 1024;
 /// JSON 정수를 손실 없이 주고받는 상한(2^53 - 1).
 const MAX_INTEGER: i64 = 9_007_199_254_740_991;
 
@@ -45,6 +47,7 @@ enum RawArg {
     Integer { min: i64, max: i64 },
     // 단위 variant는 모르는 필드를 거부하지 않아 빈 구조체로 둔다
     Segment {},
+    FilePath {},
 }
 
 /// 값 규칙까지 통과한 설정.
@@ -64,7 +67,9 @@ pub(super) struct Upstream {
 #[derive(Debug)]
 pub(super) struct Tool {
     pub(super) upstream: String,
+    pub(super) endpoint: &'static Endpoint,
     path: Vec<Part>,
+    query: Vec<(String, Part)>,
     args: BTreeMap<String, Arg>,
 }
 
@@ -79,10 +84,11 @@ pub(super) enum Arg {
     OneOf(Vec<String>),
     Integer { min: u64, max: u64 },
     Segment,
+    FilePath,
 }
 
 impl Arg {
-    /// 경로에 넣을 문자열. 규칙에 맞지 않으면 None.
+    /// 경로나 쿼리에 넣을 문자열. 규칙에 맞지 않으면 None.
     fn accept(&self, value: &Value) -> Option<String> {
         match self {
             Arg::OneOf(values) => {
@@ -94,27 +100,37 @@ impl Arg {
                 (*min..=*max).contains(&value).then(|| value.to_string())
             }
             Arg::Segment => value.as_str().filter(|v| is_segment(v)).map(str::to_owned),
+            Arg::FilePath => value
+                .as_str()
+                .filter(|v| v.len() <= MAX_FILE_PATH_BYTES && v.split('/').all(is_segment))
+                .map(str::to_owned),
         }
     }
 }
 
 impl Tool {
-    /// 인자를 검사하고 경로를 만든다. 규칙에 맞지 않으면 None.
+    /// 인자를 검사하고 경로와 쿼리를 만든다. 규칙에 맞지 않으면 None.
     pub(super) fn path(&self, args: &Map<String, Value>) -> Option<String> {
         if args.len() != self.args.len() {
             return None;
         }
-        let mut path = String::new();
+        let text = |part: &Part| match part {
+            Part::Literal(text) => Some(text.clone()),
+            Part::Arg(name) => self.args.get(name)?.accept(args.get(name)?),
+        };
+        let mut target = String::new();
         for part in &self.path {
-            path.push('/');
-            match part {
-                Part::Literal(text) => path.push_str(text),
-                Part::Arg(name) => {
-                    path.push_str(&self.args.get(name)?.accept(args.get(name)?)?);
-                }
-            }
+            target.push('/');
+            target.push_str(&text(part)?);
         }
-        Some(path)
+        for (i, (key, part)) in self.query.iter().enumerate() {
+            target.push(if i == 0 { '?' } else { '&' });
+            target.push_str(key);
+            target.push('=');
+            target.push_str(&text(part)?);
+        }
+        // 인자 검사에 빈틈이 있어도 표의 모양이 아닌 대상은 보내지 않는다
+        self.endpoint.admits(&target).then_some(target)
     }
 }
 
@@ -233,10 +249,13 @@ impl Config {
             }
             let name = raw.name.clone();
             let bad = |why: &str| Refusal::new("config_tool", format!("{name}: {why}"));
-            if !upstreams.contains_key(&raw.upstream) {
+            let Some(upstream) = upstreams.get(&raw.upstream) else {
                 return Err(bad("없는 상류입니다"));
-            }
+            };
             let tool = tool(raw).map_err(bad)?;
+            if tool.endpoint.raw_only && upstream.accept != allow::RAW {
+                return Err(bad("파일 조회 상류의 accept는 원문 형식이어야 합니다"));
+            }
             if tools.insert(name.clone(), tool).is_some() {
                 return Err(bad("도구 이름이 겹칩니다"));
             }
@@ -298,38 +317,90 @@ fn tool(raw: RawTool) -> Result<Tool, &'static str> {
                 }
             }
             RawArg::Segment {} => Arg::Segment,
+            RawArg::FilePath {} => Arg::FilePath,
         };
         args.insert(name, arg);
     }
 
-    let rest = raw
-        .path
-        .strip_prefix('/')
-        .filter(|_| raw.path.len() <= 1024)
-        .ok_or("path는 `/`로 시작하는 1024바이트 이하여야 합니다")?;
+    if raw.path.len() > 1024 {
+        return Err("path는 1024바이트 이하여야 합니다");
+    }
+    let (template, pairs) = match raw.path.split_once('?') {
+        Some((template, pairs)) => (template, Some(pairs)),
+        None => (raw.path.as_str(), None),
+    };
+    let endpoint = allow::find(template).ok_or("path가 허용 표에 없습니다")?;
+
     let mut used = BTreeSet::new();
-    let mut path = Vec::new();
-    for part in rest.split('/') {
-        let placeholder = part.strip_prefix('{').and_then(|p| p.strip_suffix('}'));
-        path.push(match placeholder {
-            Some(name) => {
-                if !args.contains_key(name) || !used.insert(name) {
-                    return Err("path의 자리표시자가 args와 맞지 않습니다");
-                }
-                Part::Arg(name.to_owned())
-            }
-            None if is_literal(part) => Part::Literal(part.to_owned()),
-            None => return Err("path의 조각이 규칙에 맞지 않습니다"),
-        });
+    let mut take = |name: &str, fits: fn(&str, &Arg) -> bool| {
+        let arg = args
+            .get(name)
+            .filter(|_| used.insert(name.to_owned()))
+            .ok_or("path의 자리표시자가 args와 맞지 않습니다")?;
+        if !fits(name, arg) {
+            return Err("인자의 kind나 값이 자리와 맞지 않습니다");
+        }
+        Ok(Part::Arg(name.to_owned()))
+    };
+    // 글자 조각은 표와 같은 글자이거나 질의 이름이라 더 볼 것이 없다
+    let path = template
+        .split('/')
+        .skip(1)
+        .map(|part| match placeholder(part) {
+            Some(name) => take(name, fits_path),
+            None => Ok(Part::Literal(part.to_owned())),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut keys = BTreeSet::new();
+    let mut query = Vec::new();
+    for pair in pairs.into_iter().flat_map(|pairs| pairs.split('&')) {
+        let (key, value) = pair.split_once('=').ok_or("쿼리는 `키=값`이어야 합니다")?;
+        if !endpoint.allows_key(key) || !keys.insert(key) {
+            return Err("허용하지 않거나 겹친 쿼리 키입니다");
+        }
+        let part = match placeholder(value) {
+            Some(name) => take(name, |_, arg| fits_query(arg))?,
+            None if is_segment(value) => Part::Literal(value.to_owned()),
+            None => return Err("쿼리 값이 조각 규칙에 맞지 않습니다"),
+        };
+        query.push((key.to_owned(), part));
     }
     if used.len() != args.len() {
         return Err("path에 쓰지 않은 인자가 있습니다");
     }
     Ok(Tool {
         upstream: raw.upstream,
+        endpoint,
         path,
+        query,
         args,
     })
+}
+
+fn placeholder(part: &str) -> Option<&str> {
+    part.strip_prefix('{')?.strip_suffix('}')
+}
+
+/// 경로 자리표시자가 받는 인자인지 본다. `{repo}`의 목록이 허용 저장소 목록이다.
+fn fits_path(slot: &str, arg: &Arg) -> bool {
+    match slot {
+        "repo" => {
+            matches!(arg, Arg::OneOf(values) if values.iter().all(|v| v.split('/').count() == 2))
+        }
+        "number" => matches!(arg, Arg::Integer { min: 1.., .. }),
+        "path" => matches!(arg, Arg::FilePath | Arg::OneOf(_)),
+        "ref" => !matches!(arg, Arg::Integer { .. }) && fits_query(arg),
+        _ => false,
+    }
+}
+
+fn fits_query(arg: &Arg) -> bool {
+    match arg {
+        Arg::Integer { .. } | Arg::Segment => true,
+        Arg::OneOf(values) => values.iter().all(|v| !v.contains('/')),
+        Arg::FilePath => false,
+    }
 }
 
 fn is_name(name: &str) -> bool {
@@ -338,19 +409,6 @@ fn is_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-}
-
-/// 설정 `path`의 글자 조각.
-fn is_literal(part: &str) -> bool {
-    !matches!(part, "" | "." | "..")
-        && part
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._~-".contains(&b))
-}
-
-/// 인자에서 오는 조각.
-fn is_segment(part: &str) -> bool {
-    part.len() <= 128 && !part.contains('~') && is_literal(part)
 }
 
 /// `https://<호스트>[:포트]` 또는 `http://127.0.0.1:<포트>`.
@@ -423,7 +481,7 @@ mod tests {
             .replace("max = 9007199254740991", "max = 10")
             .replace(
                 "path = \"/repos/{repo}/issues/{number}\"",
-                "path = \"/repos/{repo}/issues/{number}/{ref}\"",
+                "path = \"/repos/{repo}/git/trees/{ref}?recursive={number}\"",
             )
             + "\n[tools.args.ref]\nkind = \"segment\"\n";
         let config = Config::parse(source.as_bytes()).unwrap();
@@ -465,6 +523,325 @@ mod tests {
         ] {
             assert_eq!(tool.path(args.as_object().unwrap()), None, "{args}");
         }
+    }
+
+    fn github() -> Config {
+        Config::parse(include_bytes!("../../testdata/proxy/github.toml")).unwrap()
+    }
+
+    /// 상류 하나와 도구 하나인 설정. `args`는 `[tools.args]` 아래의 줄.
+    fn tool_config(accept: &str, path: &str, args: &str) -> String {
+        format!(
+            "version = 1\n[upstreams.up]\nbase_url = \"https://example.com\"\n\
+             token_file = \"/t\"\naccept = \"{accept}\"\n[[tools]]\nname = \"t\"\n\
+             upstream = \"up\"\npath = \"{path}\"\n[tools.args]\n{args}"
+        )
+    }
+
+    fn result(accept: &str, path: &str, args: &str) -> Result<(), &'static str> {
+        Config::parse(tool_config(accept, path, args).as_bytes())
+            .map(|_| ())
+            .map_err(|refusal| refusal.code)
+    }
+
+    const REPO: &str = "repo = { kind = \"one_of\", values = [\"o/r\"] }\n";
+    const NUMBER: &str = "number = { kind = \"integer\", min = 1, max = 9 }\n";
+
+    #[test]
+    fn github_example_parses() {
+        let config = github();
+        let repo = "example-org/example-repo";
+        let one = json!({"repo": repo, "number": 17});
+        let paged = json!({"repo": repo, "number": 17, "page": 2});
+        let expected = [
+            (
+                "list_files",
+                json!({"repo": repo, "ref": "main"}),
+                "/git/trees/main?recursive=1",
+            ),
+            (
+                "read_file",
+                json!({"repo": repo, "path": "src/proxy/mod.rs", "ref": "main"}),
+                "/contents/src/proxy/mod.rs?ref=main",
+            ),
+            ("read_issue", one.clone(), "/issues/17"),
+            (
+                "read_issue_comments",
+                paged.clone(),
+                "/issues/17/comments?per_page=30&page=2",
+            ),
+            ("read_pull_request", one.clone(), "/pulls/17"),
+            (
+                "read_pull_request_comments",
+                paged.clone(),
+                "/pulls/17/comments?per_page=30&page=2",
+            ),
+            ("read_pull_request_diff", one, "/pulls/17"),
+            (
+                "read_pull_request_files",
+                paged.clone(),
+                "/pulls/17/files?per_page=30&page=2",
+            ),
+            (
+                "read_pull_request_reviews",
+                paged,
+                "/pulls/17/reviews?per_page=30&page=2",
+            ),
+        ];
+        let names: Vec<&str> = config.tools.keys().map(String::as_str).collect();
+        assert_eq!(names, expected.each_ref().map(|(name, _, _)| *name));
+        for (name, args, target) in expected {
+            let (_, tool) = config.tool(name).unwrap();
+            assert_eq!(
+                tool.path(args.as_object().unwrap()),
+                Some(format!("/repos/{repo}{target}")),
+                "{name}"
+            );
+        }
+        let accept = |name| &config.upstream(config.tool(name).unwrap().1).accept;
+        assert_eq!(accept("read_file"), allow::RAW);
+        assert_eq!(
+            accept("read_pull_request_diff"),
+            "application/vnd.github.diff"
+        );
+    }
+
+    #[test]
+    fn paths_outside_table_are_refused() {
+        // 인자는 자리표시자에 맞춰 두어 표 대조만 거부 이유가 되게 한다
+        for path in [
+            "/search/issues",
+            "/search/code",
+            "/graphql",
+            "/api/graphql",
+            "/v1/query",
+            "/v1/queries",
+            "/v1/queries/{query}",
+            "/v1/queries/a/b",
+            "/v1/queries/A",
+            "/repos/{repo}",
+            "/repos/{repo}/issues",
+            "/repos/{owner}/{name}/issues/{number}",
+            "/repos/{repo}/issues/{number}/",
+            "/REPOS/{repo}/issues/{number}",
+            "/repos/o/r/issues/{number}",
+            "/api/v3/v1/queries/a",
+            "/api/v1/query",
+        ] {
+            let args: String = [
+                ("{repo}", REPO),
+                ("{number}", NUMBER),
+                ("{query}", "query = { kind = \"segment\" }\n"),
+                ("{owner}", "owner = { kind = \"segment\" }\n"),
+                ("{name}", "name = { kind = \"segment\" }\n"),
+            ]
+            .iter()
+            .filter(|(slot, _)| path.contains(slot))
+            .map(|(_, line)| *line)
+            .collect();
+            let refusal = Config::parse(tool_config("a/b", path, &args).as_bytes()).unwrap_err();
+            assert_eq!(refusal.code, "config_tool", "{path}");
+            assert!(refusal.to_string().contains("허용 표"), "{path}: {refusal}");
+        }
+        assert_eq!(result("a/b", "/v1/queries/a", ""), Ok(()));
+    }
+
+    #[test]
+    fn enterprise_prefix() {
+        let source = tool_config(
+            "a/b",
+            "/api/v3/repos/{repo}/issues/{number}",
+            &format!("{REPO}{NUMBER}"),
+        );
+        let config = Config::parse(source.as_bytes()).unwrap();
+        let args = json!({"repo": "o/r", "number": 7});
+        assert_eq!(
+            config
+                .tool("t")
+                .unwrap()
+                .1
+                .path(args.as_object().unwrap())
+                .unwrap(),
+            "/api/v3/repos/o/r/issues/7"
+        );
+    }
+
+    #[test]
+    fn placeholder_kinds() {
+        const SEGMENT: &str = "{ kind = \"segment\" }";
+        const FILE: &str = "{ kind = \"file_path\" }";
+        const INTEGER: &str = "{ kind = \"integer\", min = 1, max = 9 }";
+        const ZERO: &str = "{ kind = \"integer\", min = 0, max = 9 }";
+        const ONE: &str = "{ kind = \"one_of\", values = [\"a\"] }";
+        const TWO: &str = "{ kind = \"one_of\", values = [\"a/b\"] }";
+        const THREE: &str = "{ kind = \"one_of\", values = [\"a/b/c\"] }";
+        const MIXED: &str = "{ kind = \"one_of\", values = [\"a/b\", \"a\"] }";
+        const ALL: [&str; 8] = [SEGMENT, FILE, INTEGER, ZERO, ONE, TWO, THREE, MIXED];
+        for (name, path, others, good) in [
+            (
+                "repo",
+                "/repos/{repo}/issues/{number}",
+                NUMBER.to_owned(),
+                &[TWO][..],
+            ),
+            (
+                "number",
+                "/repos/{repo}/issues/{number}",
+                REPO.to_owned(),
+                &[INTEGER],
+            ),
+            (
+                "path",
+                "/repos/{repo}/contents/{path}",
+                REPO.to_owned(),
+                &[FILE, ONE, TWO, THREE, MIXED],
+            ),
+            (
+                "ref",
+                "/repos/{repo}/git/trees/{ref}",
+                REPO.to_owned(),
+                &[SEGMENT, ONE],
+            ),
+            // 쿼리 값은 이름이 `repo`여도 쿼리 자리의 규칙을 따른다
+            (
+                "repo",
+                "/v1/queries/a?since={repo}",
+                String::new(),
+                &[SEGMENT, INTEGER, ZERO, ONE],
+            ),
+        ] {
+            for kind in ALL {
+                let expected = if good.contains(&kind) {
+                    Ok(())
+                } else {
+                    Err("config_tool")
+                };
+                let args = format!("{others}{name} = {kind}\n");
+                assert_eq!(result(allow::RAW, path, &args), expected, "{path} {args}");
+            }
+        }
+
+        let issue = "/repos/{repo}/issues/{number}";
+        assert_eq!(result("a/b", issue, REPO), Err("config_tool"));
+        let unused = format!("{REPO}{NUMBER}extra = {SEGMENT}\n");
+        assert_eq!(result("a/b", issue, &unused), Err("config_tool"));
+        let extra_field = format!("{REPO}path = {{ kind = \"file_path\", max = 1 }}\n");
+        assert_eq!(
+            result(allow::RAW, "/repos/{repo}/contents/{path}", &extra_field),
+            Err("config_malformed")
+        );
+    }
+
+    #[test]
+    fn query_rules() {
+        let since = "since = { kind = \"segment\" }\n";
+        for (path, args) in [
+            ("/v1/queries/a?since={since}", since),
+            ("/v1/queries/a?x={since}&by_team=a.b-c_D", since),
+        ] {
+            assert_eq!(result("a/b", path, args), Ok(()), "{path}");
+        }
+        for (path, args) in [
+            ("/v1/queries/a?", ""),
+            ("/v1/queries/a?since", ""),
+            ("/v1/queries/a?since=", ""),
+            ("/v1/queries/a?=1", ""),
+            ("/v1/queries/a?since=1&", ""),
+            ("/v1/queries/a?since=1&since=2", ""),
+            ("/v1/queries/a?since=1?x=2", ""),
+            ("/v1/queries/a?Since=1", ""),
+            ("/v1/queries/a?since-day=1", ""),
+            ("/v1/queries/a?since=a%20b", ""),
+            ("/v1/queries/a?since=a/b", ""),
+            ("/v1/queries/a?since=..", ""),
+            ("/v1/queries/a?since=1#x", ""),
+            ("/v1/queries/a?since=x{since}", since),
+            ("/v1/queries/a?{since}=1", since),
+            ("/v1/queries/a?since={other}", since),
+            ("/v1/queries/a?since={since}&until={since}", since),
+        ] {
+            assert_eq!(result("a/b", path, args), Err("config_tool"), "{path}");
+        }
+
+        let args = format!("{REPO}{NUMBER}");
+        let files = "/repos/{repo}/pulls/{number}/files";
+        for (query, expected) in [
+            ("?per_page=30&page=1", Ok(())),
+            ("?page=1", Ok(())),
+            ("?per_page=30&per_page=100", Err("config_tool")),
+            ("?ref=main", Err("config_tool")),
+        ] {
+            let path = format!("{files}{query}");
+            assert_eq!(result("a/b", &path, &args), expected, "{path}");
+        }
+        let issue = "/repos/{repo}/issues/{number}?page=1";
+        assert_eq!(result("a/b", issue, &args), Err("config_tool"));
+
+        let pairs = |last: usize| {
+            let mut path = "/v1/queries/a?".to_owned();
+            for i in 0..7 {
+                path += &format!("k{i}={}&", "a".repeat(128));
+            }
+            path += "z=";
+            path + &"a".repeat(last)
+        };
+        let fill = 1024 - pairs(0).len();
+        assert!(fill < 128);
+        assert_eq!(result("a/b", &pairs(fill), ""), Ok(()));
+        assert_eq!(result("a/b", &pairs(fill + 1), ""), Err("config_tool"));
+    }
+
+    #[test]
+    fn contents_needs_raw_accept() {
+        let args = format!("{REPO}path = {{ kind = \"file_path\" }}\n");
+        let path = "/repos/{repo}/contents/{path}";
+        assert_eq!(result(allow::RAW, path, &args), Ok(()));
+        for accept in [
+            "application/vnd.github+json",
+            "application/vnd.github.raw",
+            "application/vnd.github.object+json",
+        ] {
+            assert_eq!(result(accept, path, &args), Err("config_tool"), "{accept}");
+        }
+    }
+
+    #[test]
+    fn file_path_rules() {
+        let accept = |value: Value| Arg::FilePath.accept(&value);
+        let max = "a/".repeat(511) + "aa";
+        assert_eq!(max.len(), 1024);
+        for good in ["a", ".github/workflows/ci.yml", max.as_str()] {
+            assert_eq!(accept(json!(good)).as_deref(), Some(good));
+        }
+        let long = format!("{max}a");
+        for bad in [
+            "", "/", "/a", "a/", "a//b", ".", "..", "../a", "a/./b", "a/../b", "%2e%2e/a", "a~b",
+            "a b", "a?b", "a#b", "@types/a", "[id]", "가", &long,
+        ] {
+            assert_eq!(accept(json!(bad)), None, "{bad}");
+        }
+        assert_eq!(accept(json!(1)), None);
+    }
+
+    #[test]
+    fn built_target_is_checked_again() {
+        let tool = |value: &str| Tool {
+            upstream: "up".into(),
+            endpoint: allow::find("/repos/{repo}/contents/{path}").unwrap(),
+            path: ["repos", "o", "r", "contents"]
+                .map(|text| Part::Literal(text.into()))
+                .into_iter()
+                .chain([Part::Arg("path".into())])
+                .collect(),
+            query: Vec::new(),
+            args: BTreeMap::from([("path".into(), Arg::OneOf(vec![value.into()]))]),
+        };
+        let build = |value: &str| {
+            let args = json!({ "path": value });
+            tool(value).path(args.as_object().unwrap())
+        };
+        assert_eq!(build("a/b").as_deref(), Some("/repos/o/r/contents/a/b"));
+        assert_eq!(build("a/../b"), None);
     }
 
     #[test]
