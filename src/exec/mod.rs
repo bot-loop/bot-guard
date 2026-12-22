@@ -1,15 +1,17 @@
 //! 승인 1회 실행. 저장소에 선점한 뒤에만 바깥 시스템을 부르고, 결과는 되읽기로만 확정한다.
 //! 실행 순서와 재시작 복구 계약은 `docs/design/tasks/bg-5.md`.
 
+mod allow;
 pub mod handlers;
 mod store;
 mod verdict;
 
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::approval::{self, Approval, ApprovalError};
 use crate::config::ApprovalConfig;
+pub use allow::Allowlist;
 use handlers::{ExecuteError, Resolver};
 use store::Store;
 pub use store::{Row, StoreError, create_store};
@@ -22,6 +24,9 @@ pub trait Notifier: Send + Sync {
 
 /// Unix 초(UTC).
 pub type Clock = Box<dyn Fn() -> i64 + Send + Sync>;
+
+/// `Clock`과 같은 시계. 허용 목록과 핸들러가 나눠 갖는다.
+pub type Now = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {

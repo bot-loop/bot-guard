@@ -21,6 +21,7 @@ pub use card::{
 };
 pub(crate) use envelope::decode_key_bytes;
 pub use error::ApprovalError;
+pub(crate) use fields::{POLICY_PREFIX, has_control, is_lower_hex};
 use json::ObjectOnly;
 pub use params::{MAX_SAFE_INT, ParamValue};
 

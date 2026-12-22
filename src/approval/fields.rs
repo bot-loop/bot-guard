@@ -1,7 +1,7 @@
 use super::error::ApprovalError;
 use super::{Approval, CARD_TEMPLATE, MAX_ATTACHMENT_BYTES, MAX_SAFE_INT, ParamValue};
 
-const POLICY_PREFIX: &str = "policy:";
+pub(crate) const POLICY_PREFIX: &str = "policy:";
 /// 정책 승인을 받는 유일한 액션. 설정으로 늘리지 않는다.
 const POLICY_ACTION: &str = "post_review_comment";
 
@@ -9,11 +9,11 @@ fn bad(field: &'static str, reason: &'static str) -> ApprovalError {
     ApprovalError::InvalidField { field, reason }
 }
 
-pub(super) fn has_control(s: &str) -> bool {
+pub(crate) fn has_control(s: &str) -> bool {
     s.chars().any(char::is_control)
 }
 
-pub(super) fn is_lower_hex(s: &str) -> bool {
+pub(crate) fn is_lower_hex(s: &str) -> bool {
     s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 

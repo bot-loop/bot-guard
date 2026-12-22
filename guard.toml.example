@@ -1,0 +1,29 @@
+# 실행기 설정 예시. 값의 규칙은 README 「승인 문서 형식 v2」의 키 설정과 「허용 목록」.
+
+[approval]
+min_approvers = 1
+max_ttl_secs = 86400
+clock_skew_secs = 60
+
+# RFC 8032 7.1 TEST 1의 공개 시험 키다. 비밀 키가 공개돼 있으므로 운영에 쓰지 않는다.
+[[approval.keys]]
+id = "bot-approval-test"
+public_key = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+
+[[exec.allow]]
+action = "create_issue"
+version = "6aa4853a8d67f1db"
+targets = ["example-org/example-repo"]
+approvals = 1
+
+# 정의가 config.<이름>으로 가리키는 목록
+[exec.lists]
+issue_containers = ["example-org/example-repo"]
+issue_labels = ["bug", "ops"]
+gateways = ["edge-1"]
+deploy_envs = ["staging", "prod"]
+never_block = ["203.0.113.0/24"]
+
+[[exec.windows.deploy_freeze]]
+start = 2026-12-31T00:00:00Z
+end = 2027-01-02T00:00:00Z
