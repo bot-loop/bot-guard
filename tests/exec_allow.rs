@@ -8,7 +8,7 @@ use std::sync::Arc;
 use bot_guard::actions::ActionTypes;
 use bot_guard::config::{ApprovalConfig, ExecConfig, GuardConfig};
 use bot_guard::exec::handlers::{self, Handler};
-use bot_guard::exec::{Allowlist, Executor, Now, Refusal, RunError, State};
+use bot_guard::exec::{Allowlist, AttachmentError, Executor, Now, Refusal, RunError, State};
 use exec_support::*;
 use serde_json::{Value, json};
 
@@ -81,10 +81,13 @@ fn block_ip(cidr: &str) -> Value {
 }
 
 fn assert_refused(setup: &Setup, defs: &str, payload: Value, code: &str) {
+    assert_refused_with(setup, defs, payload, Refusal::NotAllowed(code.into()));
+}
+
+fn assert_refused_with(setup: &Setup, defs: &str, payload: Value, why: Refusal) {
     let defs = ActionTypes::parse(defs).unwrap().card_defs().unwrap();
     let result = setup.executor.run(&sealed(&defs, payload));
-    let want = RunError::Refused(Refusal::NotAllowed(code.into()));
-    assert_eq!(result, Err(want));
+    assert_eq!(result, Err(RunError::Refused(why)));
     assert_eq!(calls(&setup.fake.dir), 0);
     assert_eq!(readbacks(&setup.fake.dir), 0);
     assert_eq!(setup.executor.find(&nonce('a')).unwrap(), None);
@@ -226,12 +229,19 @@ fn create_issue(container: &str) -> Value {
 #[test]
 fn issue_container_outside_list_is_refused() {
     let types = || ActionTypes::pinned().unwrap();
-    for (container, code) in [
-        ("example-org/other", "target_not_listed"),
-        ("example-org/listed-only", "target_not_listed"),
-        ("example-org/target-only", "validation:container_allowed"),
+    let not_allowed = |code: &str| Refusal::NotAllowed(code.into());
+    for (container, why) in [
+        ("example-org/other", not_allowed("target_not_listed")),
+        ("example-org/listed-only", not_allowed("target_not_listed")),
+        (
+            "example-org/target-only",
+            not_allowed("validation:container_allowed"),
+        ),
         // 목록을 모두 지난 승인은 첨부 확인에서 멈춘다
-        ("example-org/both", "attachments_unavailable"),
+        (
+            "example-org/both",
+            Refusal::Attachment(AttachmentError::Missing),
+        ),
     ] {
         let (approval, exec) = config(
             r#"
@@ -261,7 +271,7 @@ issue_labels = []
             fake,
             executor,
         };
-        assert_refused(&setup, DEFS, create_issue(container), code);
+        assert_refused_with(&setup, DEFS, create_issue(container), why);
     }
 }
 
