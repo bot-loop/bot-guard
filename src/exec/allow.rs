@@ -167,6 +167,7 @@ mod tests {
 
     use serde_json::{Value, json};
 
+    use super::super::Attachments;
     use super::super::handlers::{ExecuteError, Observation};
     use super::*;
     use crate::config::GuardConfig;
@@ -181,10 +182,10 @@ mod tests {
     struct Stub(i64);
 
     impl Handler for Stub {
-        fn check(&self, _: &Approval) -> Result<(), String> {
+        fn check(&self, _: &Approval, _: &Attachments) -> Result<(), String> {
             unreachable!()
         }
-        fn execute(&self, _: &Approval) -> Result<(), ExecuteError> {
+        fn execute(&self, _: &Approval, _: &Attachments) -> Result<(), ExecuteError> {
             unreachable!()
         }
         fn readback(&self, _: &Approval) -> Observation {

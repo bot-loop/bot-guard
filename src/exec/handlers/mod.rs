@@ -1,6 +1,36 @@
-//! 액션별 확인, 호출, 되읽기의 자리. 운영용 구현은 허용 목록(#4)과 핸들러 이슈가 채운다.
+//! 액션별 확인, 호출, 되읽기. 계약은 `docs/design/v0.1-executor.md`.
 
+mod create_issue;
+pub(crate) mod github;
+mod open_pr;
+#[cfg(test)]
+pub(super) mod testing;
+
+use super::{Attachments, Now};
 use crate::approval::Approval;
+use crate::config::ExecConfig;
+use create_issue::CreateIssue;
+use github::GitHub;
+use open_pr::OpenPr;
+
+/// 구현한 핸들러 이름. handlers.txt와 같다.
+pub const NAMES: &[&str] = &["create_issue", "open_pr"];
+
+/// 설정이 있는 핸들러만 만든다.
+pub fn build(cfg: &ExecConfig, _now: &Now) -> Vec<(&'static str, Box<dyn Handler>)> {
+    let mut handlers: Vec<(&'static str, Box<dyn Handler>)> = Vec::new();
+    if let Some(github) = &cfg.github {
+        handlers.push(("create_issue", Box::new(CreateIssue(GitHub::new(github)))));
+        handlers.push((
+            "open_pr",
+            Box::new(OpenPr {
+                github: GitHub::new(github),
+                allowed: cfg.open_pr.clone(),
+            }),
+        ));
+    }
+    handlers
+}
 
 /// 오류 문자열에 토큰, 요청 헤더, 첨부 내용을 넣지 않는다. 저장소에 남는다.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,11 +58,11 @@ pub enum Observation {
 
 pub trait Handler: Send + Sync {
     /// 읽기만 한다. 바깥 시스템을 바꾸지 않는다.
-    fn check(&self, approval: &Approval) -> Result<(), String>;
+    fn check(&self, approval: &Approval, attachments: &Attachments) -> Result<(), String>;
     /// 바깥 시스템을 바꾸는 호출. 스스로 재시도하지 않는다. 시간 제한을 반드시 둔다.
     /// 죽은 프로세스는 응답을 잃으므로 `proposal_id`를 대상에 남겨 되읽기 때 찾을 수 있게 한다.
-    fn execute(&self, approval: &Approval) -> Result<(), ExecuteError>;
-    /// 읽기만 한다. 재시작 뒤 새 프로세스에서 승인 내용만으로 답할 수 있어야 한다.
+    fn execute(&self, approval: &Approval, attachments: &Attachments) -> Result<(), ExecuteError>;
+    /// 읽기만 한다. 재시작 뒤 새 프로세스에서 첨부 없이 승인 내용만으로 답할 수 있어야 한다.
     fn readback(&self, approval: &Approval) -> Observation;
     /// 호출 뒤 이만큼 지나야 `Absent`를 실패로 확정한다. 0 이상.
     /// 호출 직전 시각부터 재므로 `execute`의 시간 제한보다 길게 둔다.
@@ -44,4 +74,28 @@ pub trait Resolver: Send + Sync {
     fn for_execute(&self, approval: &Approval) -> Result<&dyn Handler, String>;
     /// 되읽기용. 허용 목록에서 빠진 버전이라도 핸들러가 남아 있으면 돌려준다.
     fn for_readback(&self, approval: &Approval) -> Option<&dyn Handler>;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::config::GuardConfig;
+
+    #[test]
+    fn names_match_file_and_build() {
+        let file: Vec<&str> = include_str!("handlers.txt").lines().collect();
+        assert_eq!(file, NAMES);
+        assert!(NAMES.is_sorted());
+
+        let now: Now = Arc::new(|| 0);
+        let example = include_str!("../../../guard.toml.example");
+        let mut cfg = GuardConfig::from_toml_str(example).unwrap().exec.unwrap();
+        let built: Vec<&str> = build(&cfg, &now).iter().map(|(name, _)| *name).collect();
+        assert_eq!(built, NAMES);
+
+        cfg.github = None;
+        assert!(build(&cfg, &now).is_empty());
+    }
 }

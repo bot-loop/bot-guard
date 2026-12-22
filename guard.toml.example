@@ -27,3 +27,15 @@ never_block = ["203.0.113.0/24"]
 [[exec.windows.deploy_freeze]]
 start = 2026-12-31T00:00:00Z
 end = 2027-01-02T00:00:00Z
+
+# GitHub 핸들러(create_issue, open_pr). login은 토큰의 계정
+[exec.github]
+base_url = "https://api.github.com"
+login = "example-bot"
+token_file = "/run/bot-guard/github-write-token"
+
+# PR을 열 수 있는 저장소와 바꿀 수 있는 경로
+[[exec.open_pr]]
+repo = "example-org/example-repo"
+base = "main"
+paths = ["docs/", "README.md"]

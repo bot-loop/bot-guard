@@ -11,7 +11,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use bot_guard::approval::{ActionDefs, Approval, card_canonical};
 use bot_guard::config::{ApprovalConfig, GuardConfig};
 use bot_guard::exec::handlers::{ExecuteError, Handler, Observation, Resolver};
-use bot_guard::exec::{Executor, Notifier, Row, create_store};
+use bot_guard::exec::{Attachments, Executor, Notifier, Row, create_store};
 use ed25519_dalek::SigningKey;
 
 use crate::common;
@@ -196,7 +196,7 @@ impl Fake {
 }
 
 impl Handler for Fake {
-    fn check(&self, _: &Approval) -> Result<(), String> {
+    fn check(&self, _: &Approval, _: &Attachments) -> Result<(), String> {
         self.crash_at(Crash::InCheck);
         let script = self.script.lock().unwrap();
         if let Some(hook) = &script.in_check {
@@ -208,7 +208,7 @@ impl Handler for Fake {
         }
     }
 
-    fn execute(&self, approval: &Approval) -> Result<(), ExecuteError> {
+    fn execute(&self, approval: &Approval, _: &Attachments) -> Result<(), ExecuteError> {
         self.crash_at(Crash::BeforeEffect);
         let (error, panics) = {
             let script = self.script.lock().unwrap();

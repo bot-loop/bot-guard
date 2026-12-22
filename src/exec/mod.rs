@@ -2,7 +2,9 @@
 //! 실행 순서와 재시작 복구 계약은 `docs/design/tasks/bg-5.md`.
 
 mod allow;
+mod attachments;
 pub mod handlers;
+mod http;
 mod record;
 mod store;
 mod verdict;
@@ -13,6 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::approval::{self, Approval, ApprovalError};
 use crate::config::ApprovalConfig;
 pub use allow::Allowlist;
+pub use attachments::Attachments;
 use handlers::{ExecuteError, Resolver};
 pub use record::{Record, RecordError};
 use store::Store;
@@ -177,6 +180,11 @@ impl Executor {
             .resolver
             .for_execute(&approval)
             .map_err(Refusal::NotAllowed)?;
+        // 첨부의 해시를 확인하는 길이 아직 없다(#25).
+        if !approval.attachments.is_empty() {
+            return Err(Refusal::NotAllowed("attachments_unavailable".into()).into());
+        }
+        let attachments = Attachments::none();
 
         if !store.claim(&approval, envelope, now).map_err(before_call)? {
             let row = used(&store, &approval)?.ok_or_else(|| {
@@ -192,7 +200,7 @@ impl Executor {
                 .map_err(before_call)?;
             Ok(verdict)
         };
-        if let Err(why) = handler.check(&approval) {
+        if let Err(why) = handler.check(&approval, &attachments) {
             return fail_before_call("check_failed", why);
         }
         let calling_at = (self.clock)();
@@ -201,7 +209,7 @@ impl Executor {
         }
         store.mark_calling(nonce, calling_at).map_err(before_call)?;
 
-        let verdict = match handler.execute(&approval) {
+        let verdict = match handler.execute(&approval, &attachments) {
             Err(ExecuteError::NotApplied(why)) => Verdict::new(State::Failed, "not_applied", why),
             outcome => {
                 // 되읽기 전 시각을 쓴다. 되읽는 데 걸린 시간을 정착 시간으로 치지 않는다.

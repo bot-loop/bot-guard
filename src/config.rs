@@ -1,12 +1,15 @@
 //! `guard.toml`의 `[approval]`과 `[exec]` 절. 설정 오류는 느슨한 기본값으로 바꾸지 않고 거부한다.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use ed25519_dalek::VerifyingKey;
 use serde::Deserialize;
 
 use crate::actions::ActionTypes;
 use crate::approval::{ActionDefs, decode_key_bytes};
+use crate::exec::handlers::github::{is_branch, is_login, is_path, is_repo};
+use crate::proxy::config::is_base_url;
 
 #[derive(Debug)]
 pub struct GuardConfig {
@@ -47,6 +50,63 @@ impl KeyRing {
 pub struct ExecConfig {
     pub allow: Vec<AllowEntry>,
     pub lists: Lists,
+    /// 없으면 GitHub 핸들러를 만들지 않는다.
+    pub github: Option<GithubConfig>,
+    pub open_pr: Vec<OpenPrEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GithubConfig {
+    pub base_url: String,
+    /// 토큰의 계정. 되읽을 때 작성자와 비교한다.
+    pub login: String,
+    pub token_file: PathBuf,
+}
+
+impl GithubConfig {
+    fn check(&self) -> Result<(), ConfigError> {
+        let field = if !is_base_url(&self.base_url) {
+            "exec.github.base_url"
+        } else if !is_login(&self.login) {
+            "exec.github.login"
+        } else if !self.token_file.is_absolute() {
+            "exec.github.token_file"
+        } else {
+            return Ok(());
+        };
+        Err(ConfigError::BadValue { field })
+    }
+}
+
+/// PR을 열 수 있는 저장소와 기준 브랜치, 그 안에서 바꿀 수 있는 경로.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenPrEntry {
+    pub repo: String,
+    pub base: String,
+    /// `/`로 끝나면 그 아래 전부, 아니면 파일 하나.
+    pub paths: Vec<String>,
+}
+
+impl OpenPrEntry {
+    fn check(&self) -> Result<(), ConfigError> {
+        let paths_ok = (1..=64).contains(&self.paths.len())
+            && self
+                .paths
+                .iter()
+                .all(|p| p.len() <= 255 && is_path(p.strip_suffix('/').unwrap_or(p)));
+        let field = if !is_repo(&self.repo) {
+            "exec.open_pr.repo"
+        } else if !is_branch(&self.base) {
+            "exec.open_pr.base"
+        } else if !paths_ok {
+            "exec.open_pr.paths"
+        } else {
+            return Ok(());
+        };
+        Err(ConfigError::BadValue { field })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -186,6 +246,9 @@ struct RawExec {
     lists: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     windows: BTreeMap<String, Vec<RawWindow>>,
+    github: Option<GithubConfig>,
+    #[serde(default)]
+    open_pr: Vec<OpenPrEntry>,
 }
 
 #[derive(Deserialize)]
@@ -257,12 +320,31 @@ impl TryFrom<RawExec> for ExecConfig {
             let read = read.ok_or_else(|| bad(name.clone(), "window"))?;
             windows.insert(name, read);
         }
+        if let Some(github) = &raw.github {
+            github.check()?;
+        }
+        if raw.open_pr.len() > 64 {
+            return Err(ConfigError::BadValue {
+                field: "exec.open_pr",
+            });
+        }
+        for (i, e) in raw.open_pr.iter().enumerate() {
+            e.check()?;
+            if raw.open_pr[..i]
+                .iter()
+                .any(|p| p.repo == e.repo && p.base == e.base)
+            {
+                return Err(bad(format!("open_pr {} {}", e.repo, e.base), "duplicate"));
+            }
+        }
         Ok(ExecConfig {
             allow: raw.allow,
             lists: Lists {
                 strings: raw.lists,
                 windows,
             },
+            github: raw.github,
+            open_pr: raw.open_pr,
         })
     }
 }
@@ -562,5 +644,99 @@ mod tests {
         }
         let none = exec("[exec.windows]\nw = []").unwrap();
         assert_eq!(none.lists.windows["w"], []);
+    }
+
+    #[test]
+    fn github_table() {
+        let github = |key: &str, value: &str| {
+            let mut toml = String::from("[exec.github]\n");
+            for (name, good) in [
+                ("base_url", "https://api.github.com"),
+                ("login", "example-bot"),
+                ("token_file", "/run/token"),
+            ] {
+                let value = if name == key { value } else { good };
+                toml.push_str(&format!("{name} = {value:?}\n"));
+            }
+            exec(&toml)
+        };
+        let cfg = github("login", "example-bot[bot]").unwrap().github.unwrap();
+        assert_eq!(cfg.login, "example-bot[bot]");
+        assert_eq!(cfg.token_file, PathBuf::from("/run/token"));
+        assert!(github("base_url", "http://127.0.0.1:20800").is_ok());
+        for (key, value, field) in [
+            ("base_url", "http://api.example.com", "exec.github.base_url"),
+            (
+                "base_url",
+                "https://api.example.com/x",
+                "exec.github.base_url",
+            ),
+            ("login", "a b", "exec.github.login"),
+            ("token_file", "token", "exec.github.token_file"),
+        ] {
+            let err = github(key, value).unwrap_err();
+            assert_eq!(err, ConfigError::BadValue { field }, "{value}");
+        }
+        for toml in [
+            "[exec.github]\nbase_url = \"https://api.github.com\"\nlogin = \"a\"",
+            "[exec.github]\nbase_url = \"https://api.github.com\"\nlogin = \"a\"\ntoken_file = \"/t\"\ntoken = \"x\"",
+        ] {
+            assert!(matches!(exec(toml), Err(ConfigError::Parse(_))), "{toml}");
+        }
+    }
+
+    #[test]
+    fn open_pr_table() {
+        let entry = |repo: &str, base: &str, paths: &[&str]| {
+            format!("[[exec.open_pr]]\nrepo = {repo:?}\nbase = {base:?}\npaths = {paths:?}\n")
+        };
+        let good = entry("example-org/a", "main", &["docs/", "README.md"]);
+        assert_eq!(exec(&good).unwrap().open_pr.len(), 1);
+        let other_base = entry("example-org/a", "release/1", &["docs/"]);
+        assert_eq!(
+            exec(&(good.clone() + &other_base)).unwrap().open_pr.len(),
+            2
+        );
+        assert_eq!(
+            exec(&(good.clone() + &good)).unwrap_err(),
+            bad("open_pr example-org/a main", "duplicate")
+        );
+        let many = vec!["docs/"; 65];
+        for (repo, base, paths, field) in [
+            ("example-org", "main", &["docs/"][..], "exec.open_pr.repo"),
+            ("example-org/a", "a//b", &["docs/"], "exec.open_pr.base"),
+            ("example-org/a", "main", &[], "exec.open_pr.paths"),
+            ("example-org/a", "main", &many, "exec.open_pr.paths"),
+            ("example-org/a", "main", &["/"], "exec.open_pr.paths"),
+            ("example-org/a", "main", &[""], "exec.open_pr.paths"),
+            ("example-org/a", "main", &["docs//"], "exec.open_pr.paths"),
+            ("example-org/a", "main", &["*"], "exec.open_pr.paths"),
+            ("example-org/a", "main", &[".github/"], "exec.open_pr.paths"),
+            (
+                "example-org/a",
+                "main",
+                &["docs/CODEOWNERS"],
+                "exec.open_pr.paths",
+            ),
+        ] {
+            let err = exec(&entry(repo, base, paths)).unwrap_err();
+            assert_eq!(
+                err,
+                ConfigError::BadValue { field },
+                "{repo} {base} {paths:?}"
+            );
+        }
+        let count = |n: usize| -> String {
+            (0..n)
+                .map(|i| entry("example-org/a", &format!("b{i}"), &["docs/"]))
+                .collect()
+        };
+        assert_eq!(exec(&count(64)).unwrap().open_pr.len(), 64);
+        assert_eq!(
+            exec(&count(65)).unwrap_err(),
+            ConfigError::BadValue {
+                field: "exec.open_pr"
+            }
+        );
     }
 }
