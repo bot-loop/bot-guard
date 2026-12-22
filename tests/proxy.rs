@@ -95,8 +95,15 @@ impl Dir {
     }
 
     fn config(&self, port: u16) -> PathBuf {
+        self.config_with_limits(port, 1_048_576, 600)
+    }
+
+    fn config_with_limits(&self, port: u16, body_bytes: usize, calls: usize) -> PathBuf {
         let config = format!(
             r#"version = 1
+[limits]
+body_bytes = {body_bytes}
+calls_per_minute = {calls}
 [upstreams.up]
 base_url = "http://127.0.0.1:{port}"
 token_file = "{token}"
@@ -128,6 +135,9 @@ fn start_with_files(dir: &Dir, upstream: &Upstream) -> Server {
     dir.token(TOKEN, 0o600);
     let config = format!(
         r#"version = 1
+[limits]
+body_bytes = 1048576
+calls_per_minute = 600
 [upstreams.up]
 base_url = "http://127.0.0.1:{port}"
 token_file = "{token}"
@@ -214,6 +224,17 @@ impl Server {
     fn start(dir: &Dir, upstream: &Upstream) -> Server {
         dir.token(TOKEN, 0o600);
         Server::spawn(command(&dir.config(upstream.port), "127.0.0.1:0"))
+    }
+
+    fn start_with_limits(
+        dir: &Dir,
+        upstream: &Upstream,
+        body_bytes: usize,
+        calls: usize,
+    ) -> Server {
+        dir.token(TOKEN, 0o600);
+        let config = dir.config_with_limits(upstream.port, body_bytes, calls);
+        Server::spawn(command(&config, "127.0.0.1:0"))
     }
 
     fn connect(&self) -> TcpStream {
@@ -600,6 +621,117 @@ fn response_size_limit() {
 }
 
 #[test]
+fn long_body_is_cut_and_marked() {
+    let body = Arc::new(Mutex::new(String::new()));
+    let next = body.clone();
+    let upstream = Upstream::new(move |_| ok(next.lock().unwrap().as_bytes()));
+    let dir = Dir::new("cut");
+    let server = Server::start_with_limits(&dir, &upstream, 1024, 600);
+    let call = |text: String| {
+        *body.lock().unwrap() = text;
+        let answer = server.call(&allowed());
+        assert_eq!(answer.http, 200, "{}", answer.raw);
+        answer.body
+    };
+    let full = "a".repeat(1024);
+    assert_eq!(call(full.clone()), json!({"ok": true, "body": full}));
+    assert_eq!(
+        call("a".repeat(1025)),
+        json!({"ok": true, "body": full, "truncated": {"total_bytes": 1025}})
+    );
+    // 1024는 3바이트 글자의 가운데라 그 앞 글자까지만 준다
+    assert_eq!(
+        call("가".repeat(342)),
+        json!({"ok": true, "body": "가".repeat(341), "truncated": {"total_bytes": 1026}})
+    );
+    let stderr = server.stop();
+    let sizes: Vec<&str> = stderr
+        .lines()
+        .filter_map(|line| line.split(" upstream_bytes=").nth(1)?.split(' ').next())
+        .collect();
+    assert_eq!(sizes, ["1024", "1025", "1026"], "{stderr}");
+}
+
+#[test]
+fn token_across_the_cut_is_withheld() {
+    let body = format!("{}{TOKEN}{}", "a".repeat(1012), "b".repeat(100));
+    let upstream = Upstream::fixed(ok(body.as_bytes()));
+    let dir = Dir::new("cut-token");
+    let server = Server::start_with_limits(&dir, &upstream, 1024, 600);
+    let answer = server.call(&allowed());
+    answer.assert_refused(502, "response_withheld");
+    let stderr = server.stop();
+    assert_token_kept(&upstream, &answer, &stderr);
+    let start = &TOKEN[..8];
+    assert!(!answer.raw.contains(start), "{}", answer.raw);
+    assert!(!stderr.contains(start), "{stderr}");
+}
+
+#[test]
+fn calls_over_limit_are_refused() {
+    let upstream = Upstream::new(|head| match head.contains("recursive=1 ") {
+        true => ok(b"{}"),
+        false => response("500 Internal Server Error", "", b""),
+    });
+    let dir = Dir::new("rate");
+    let server = Server::start_with_limits(&dir, &upstream, 1024, 2);
+    assert_eq!(server.call(&call_body("org/repo", 1, "main")).http, 200);
+    // 상류로 보내지 않은 호출은 세지 않는다
+    server
+        .call(&call_body("org/other", 1, "main"))
+        .assert_refused(403, "bad_args");
+    dir.token(TOKEN, 0o644);
+    server
+        .call(&allowed())
+        .assert_refused(503, "token_unavailable");
+    dir.token(TOKEN, 0o600);
+    // 상류 오류로 끝난 호출은 센다
+    server
+        .call(&call_body("org/repo", 2, "main"))
+        .assert_refused(502, "upstream_status");
+    let answer = server.call(&call_body("org/repo", 1, "main"));
+    answer.assert_refused(429, "rate_limited");
+    let wait = answer.body["error"]["retry_after_seconds"].as_u64();
+    assert!(
+        wait.is_some_and(|s| (1..=60).contains(&s)),
+        "{}",
+        answer.raw
+    );
+    assert_eq!(upstream.requests().len(), 2);
+}
+
+/// 상류는 요청 다섯을 모두 받은 뒤에야 답한다. 한 호출이 상류를 기다리는 동안 다른 호출이
+/// 막히거나 여섯째 요청이 나가면 시간 초과로 실패한다.
+#[test]
+fn concurrent_calls_share_the_limit() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dir = Dir::new("rate-many");
+    dir.token(TOKEN, 0o600);
+    let config = dir.config_with_limits(listener.local_addr().unwrap().port(), 1024, 5);
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for _ in 0..5 {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(stream.read(&mut [0u8; 4096]).unwrap() > 0);
+            held.push(stream);
+        }
+        for mut stream in held {
+            stream.write_all(&ok(b"{}")).unwrap();
+        }
+        std::thread::sleep(2 * WAIT);
+    });
+    let server = Server::spawn(command(&config, "127.0.0.1:0"));
+    let mut codes: Vec<u16> = std::thread::scope(|scope| {
+        let calls: Vec<_> = (0..12)
+            .map(|_| scope.spawn(|| server.call(&allowed()).http))
+            .collect();
+        calls.into_iter().map(|c| c.join().unwrap()).collect()
+    });
+    codes.sort_unstable();
+    assert_eq!(codes, [[200; 5].as_slice(), &[429; 7]].concat());
+}
+
+#[test]
 fn non_text_response_is_refused() {
     for (response, code) in [
         (
@@ -719,6 +851,72 @@ fn log_line_has_no_caller_text() {
     );
     assert!(lines[2].contains("tool=get_item result=bad_args status=-"));
     assert!(lines[3].contains("tool=get_item result=ok status=200 bytes="));
+}
+
+#[test]
+fn every_call_has_a_tool_span() {
+    let upstream = Upstream::new(|head| {
+        let number = head.split("recursive=").nth(1).unwrap();
+        match number.split(' ').next().unwrap() {
+            "1" => ok(b"{}"),
+            "2" => ok(b" []\n"),
+            "3" => ok(b""),
+            "4" => ok(TOKEN.as_bytes()),
+            _ => response("404 Not Found", "", b"[]"),
+        }
+    });
+    let dir = Dir::new("span");
+    let server = Server::start(&dir, &upstream);
+    for number in [1, 2, 3, 4, 5] {
+        server.call(&call_body("org/repo", number, "main"));
+    }
+    server.call(&call_body("org/repo", 1, "caller-marker/x"));
+    server.call(&allowed().replace("get_item", "caller_marker"));
+    server.call("caller marker");
+    let stderr = server.stop();
+    assert!(!stderr.contains("marker"), "{stderr}");
+    let calls: Vec<(&str, Value)> = stderr
+        .lines()
+        .skip(1)
+        .map(|line| {
+            let (head, span) = line.split_once(" span=").expect("span 칸");
+            let bytes = head.split_once(" upstream_bytes=").expect("본문 크기 칸").1;
+            (bytes, serde_json::from_str(span).unwrap())
+        })
+        .collect();
+    let expected = [
+        ("2", "get_item", "ok"),
+        ("4", "get_item", "empty"),
+        ("0", "get_item", "empty"),
+        ("25", "get_item", "error"),
+        ("-", "get_item", "error"),
+        ("-", "get_item", "error"),
+        ("-", "-", "error"),
+        ("-", "-", "error"),
+    ];
+    assert_eq!(calls.len(), expected.len(), "{stderr}");
+    for ((bytes, span), (upstream_bytes, name, status)) in calls.iter().zip(expected) {
+        assert_eq!(*bytes, upstream_bytes, "{span}");
+        let (start, end) = (&span["start"], &span["end"]);
+        // 키가 더 있거나 없으면 실패한다
+        assert_eq!(
+            *span,
+            json!({
+                "name": name,
+                "start": start,
+                "end": end,
+                "attrs": {
+                    "bot.tool.name": name,
+                    "bot.tool.readonly": true,
+                    "bot.tool.result_status": status,
+                },
+            })
+        );
+        // 자릿수가 고정된 UTC라 글자 순서가 시각 순서다
+        let (start, end) = (start.as_str().unwrap(), end.as_str().unwrap());
+        assert_eq!((start.len(), end.len()), (24, 24), "{span}");
+        assert!(start <= end, "{span}");
+    }
 }
 
 /// 종료를 기다린다. 끝나지 않으면 죽이고 실패한다.

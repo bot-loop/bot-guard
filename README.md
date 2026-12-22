@@ -171,12 +171,16 @@ bot-guard proxy --config <파일> --listen <unix 소켓 절대 경로 또는 127
 - 도구 이름과 인자를 받아 설정에 적힌 GET 요청 하나로 바꿔 실행. 설정에 없는 도구, 규칙에 맞지 않는 인자는 상류에 보내기 전에 거부
 - 준비가 끝나면 표준 오류에 `bot-guard: proxy: listening <주소>`. 시작 거부는 종료 코드 125, SIGTERM·SIGINT는 143·130
 - 유닉스 소켓 권한은 0660. TCP는 `127.0.0.1`만 받음
-- 요청 형식, 응답 판정, 시작 거부 코드는 [bg-16](docs/design/tasks/bg-16.md), 허용 표와 대조 규칙은 [v0.3 설계](docs/design/v0.3-proxy.md)의 #17 절
+- 요청 형식, 응답 판정, 시작 거부 코드는 [bg-16](docs/design/tasks/bg-16.md), 허용 표와 상한, 기록은 [v0.3 설계](docs/design/v0.3-proxy.md)의 #17, #18 절
 
 설정 파일(`testdata/proxy/proxy.toml`). 모든 필드가 필수이고 모르는 필드는 거부한다. 저장소에는 예시만 있고 기본 도구는 없다. 이슈·PR·파일 조회 도구를 모은 예시는 `testdata/proxy/github.toml`.
 
 ```toml
 version = 1
+
+[limits]
+body_bytes = 49152
+calls_per_minute = 60
 
 [upstreams.github]
 base_url = "https://api.github.com"
@@ -229,6 +233,13 @@ max = 9007199254740991
 
 `accept`는 상류마다 하나라서 같은 `base_url`과 `token_file`을 쓰는 상류를 응답 형식마다 둔다(`github.toml`의 `github`, `github_raw`, `github_diff`). `contents` 도구의 상류는 `application/vnd.github.raw+json`이어야 한다. 비공개 저장소의 폴더를 조회하면 응답의 `download_url`에 다른 토큰이 들어 있어, 파일 원문이 아닌 응답은 본문을 버리고 `upstream_not_file`로 거부한다. 폴더 내용은 `git/trees`로 읽는다.
 
+`[limits]`는 모든 도구와 호출자가 함께 쓰는 상한이다. 범위 밖이면 `config_limits`로 시작을 거부한다. 예시 값은 측정값이 아닌 시작값이라 기록을 보고 고친다.
+
+| 필드 | 뜻 | 범위 |
+|---|---|---|
+| `body_bytes` | 호출자에게 주는 본문의 바이트. JSON으로 감싸기 전 UTF-8 길이 | 1024~1048576 |
+| `calls_per_minute` | 어느 60초 동안이든 프록시 프로세스 하나가 상류로 보내는 요청 수 | 1~600 |
+
 토큰 파일:
 
 - 일반 파일(심볼릭 링크는 따라감), 그룹 쓰기와 다른 사용자 권한 없음(`mode & 0o027 == 0`). 내용은 16~4096바이트 `[A-Za-z0-9._-]`와 끝 줄바꿈 하나까지
@@ -247,8 +258,16 @@ curl --noproxy '' -H 'Content-Type: application/json' \
 
 ```json
 {"ok":true,"body":"<상류 본문 문자열>"}
+{"ok":true,"body":"<앞부분>","truncated":{"total_bytes":121535}}
 {"ok":false,"error":{"code":"upstream_status","status":404}}
+{"ok":false,"error":{"code":"rate_limited","retry_after_seconds":17}}
 ```
+
+- 상류 본문이 `body_bytes`를 넘으면 글자 경계에서 잘라 앞부분만 주고 `truncated.total_bytes`에 전체 바이트를 적음. 자르지 않은 응답에는 `truncated`가 없음. 잘린 JSON은 JSON으로 해석되지 않음
+- 상류 본문이 1048576바이트를 넘으면 자르지 않고 `upstream_too_large`. 전체 길이를 알 수 없고 유출 검사를 끝까지 하지 못함
+- `calls_per_minute`를 넘은 호출은 상류로 보내지 않고 429. `retry_after_seconds`(1~60) 뒤에 다시 부름. 상류 오류로 끝난 호출도 세고 도구·인자·토큰 검사에서 거부한 호출은 세지 않음
+- 호출자를 구분하지 않아 한 호출자가 분당 호출 수를 다 쓰면 다른 호출자도 막힘
+- 상류가 준 403과 429는 `upstream_status`
 
 | HTTP | 코드 |
 |---|---|
@@ -257,8 +276,22 @@ curl --noproxy '' -H 'Content-Type: application/json' \
 | 404, 405 | `not_found`, `method_not_allowed` |
 | 408, 415 | `request_timeout`, `unsupported_media_type` |
 | 413, 431 | `request_too_large` |
+| 429 | `rate_limited` |
 | 502 | `upstream_redirect`, `upstream_status`, `upstream_not_file`, `upstream_not_text`, `upstream_too_large`, `upstream_unreachable`, `response_withheld` |
 | 503, 504 | `busy`, `token_unavailable`, `upstream_timeout` |
+
+기록. 호출마다 표준 오류에 한 줄을 쓴다.
+
+```text
+bot-guard: proxy: call tool=read_issue result=ok status=200 bytes=5120 ms=231 upstream_bytes=5088 span={"attrs":{"bot.tool.name":"read_issue","bot.tool.readonly":true,"bot.tool.result_status":"ok"},"end":"2026-12-23T01:02:03.456Z","name":"read_issue","start":"2026-12-23T01:02:03.225Z"}
+```
+
+- `bytes`는 호출자에게 준 응답, `upstream_bytes`는 상류 본문의 바이트. 본문을 받지 못했으면 `-`
+- `span`의 값은 줄 끝까지의 JSON 하나이고 bot-record의 `record.Step`과 같은 모양. 봇을 돌리는 쪽이 실행 기록의 `steps`에 넣음
+- `bot.tool.result_status`는 `ok`(잘린 경우 포함), `empty`(성공했고 공백을 뺀 본문이 빈 문자열이나 `[]`), `error`(404를 포함한 나머지)
+- 도구 이름은 설정에 있는 것만 적고 모르는 도구와 해석하지 못한 요청은 `-`. 인자, 경로, 본문, 토큰은 적지 않음
+- 요청을 다 읽기 전에 거부한 연결(`busy`, `request_too_large`, `origin_refused` 등)은 기록이 없음
+- 표준 오류를 닫거나 버리면 기록이 사라짐. 쓰기 실패는 호출 결과에 영향이 없음
 
 샌드박스에서 닿는 방법:
 
@@ -452,6 +485,8 @@ CI의 `deny` job이 cargo-deny 0.22.3으로 `deny.toml`을 검사한다. 실행 
 - UDP·ICMP 접속, DNS 질의를 통한 유출, 허용 도메인 안의 유출(도메인 프런팅)은 막는지 확인하지 않았다
 - `cargo test`는 가짜 srt를 쓴다. 통과해도 격리를 확인한 것이 아니다
 - 도구 프록시는 macOS에서 시험용 상류로 `cargo test`와 `scripts/proxy-sandbox.sh`(srt 0.0.84)를 확인했다. Linux는 CI에서 확인한다. 실제 읽기 토큰으로 하는 GitHub 조회, GitHub Enterprise Server의 경로와 `Content-Type`, 온톨로지 API는 확인하지 못했다
+- `body_bytes`와 `calls_per_minute`의 알맞은 값은 정하지 못했다. 실제 에이전트의 호출 기록이 있어야 한다. 온톨로지 응답에서 결과 없음의 모양도 API가 없어 `empty` 판정에 넣지 못했다
+- 프록시의 기록 줄을 읽어 `bot-record`로 보내는 쪽은 아직 없다(bot-runtime#27)
 - 프록시의 유출 검사는 자기 토큰의 원문만 찾는다. 상류가 다른 모양으로 바꿔 돌려주거나 본문에 든 다른 비밀값은 걸리지 않는다. 허용 저장소 목록에 넣은 저장소의 파일은 모두 읽힌다
 - 런처가 SIGKILL로 죽으면 명령이 남는다. 감독 프로세스가 cgroup이나 컨테이너 단위로 끝내야 한다
 - macOS에서 명령이 새 세션을 만들어 프로세스 그룹을 벗어나는 경우의 정리는 확인하지 못했다

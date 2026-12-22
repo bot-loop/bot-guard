@@ -49,6 +49,8 @@ pub(super) enum Failure {
     BodyTooLarge,
     HeadTooLarge,
     UnsupportedMediaType,
+    /// 다시 부를 수 있을 때까지의 초
+    RateLimited(u64),
     UpstreamRedirect(u16),
     UpstreamStatus(u16),
     UpstreamNotFile,
@@ -71,6 +73,7 @@ impl Failure {
             Failure::RequestTimeout => 408,
             Failure::BodyTooLarge => 413,
             Failure::UnsupportedMediaType => 415,
+            Failure::RateLimited(_) => 429,
             Failure::HeadTooLarge => 431,
             Failure::UpstreamRedirect(_)
             | Failure::UpstreamStatus(_)
@@ -95,6 +98,7 @@ impl Failure {
             Failure::RequestTimeout => "request_timeout",
             Failure::BodyTooLarge | Failure::HeadTooLarge => "request_too_large",
             Failure::UnsupportedMediaType => "unsupported_media_type",
+            Failure::RateLimited(_) => "rate_limited",
             Failure::UpstreamRedirect(_) => "upstream_redirect",
             Failure::UpstreamStatus(_) => "upstream_status",
             Failure::UpstreamNotFile => "upstream_not_file",
@@ -110,8 +114,12 @@ impl Failure {
 
     pub(super) fn reply(self) -> Reply {
         let mut error = serde_json::json!({ "code": self.code() });
-        if let Failure::UpstreamRedirect(status) | Failure::UpstreamStatus(status) = self {
-            error["status"] = status.into();
+        match self {
+            Failure::UpstreamRedirect(status) | Failure::UpstreamStatus(status) => {
+                error["status"] = status.into();
+            }
+            Failure::RateLimited(seconds) => error["retry_after_seconds"] = seconds.into(),
+            _ => {}
         }
         Reply {
             http: self.http(),
