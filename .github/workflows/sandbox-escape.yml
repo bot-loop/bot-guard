@@ -5,6 +5,7 @@ on:
       - scripts/sandbox-escape.sh
       - .github/workflows/sandbox-escape.yml
       - scripts/sandbox-launcher.sh
+      - scripts/sandbox-connect.mjs
       - src/sandbox/**
       - src/main.rs
       - Cargo.lock

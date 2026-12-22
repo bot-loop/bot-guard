@@ -11,8 +11,10 @@ case $5 in
     if [ -e "$pkg/unsandboxed" ]; then exec /bin/bash -c "$5"; fi
     # 쓰기만 뚫린 샌드박스: 앞 절반(probe-write 만들기)만 실행하고 통과를 알린다
     if [ -e "$pkg/writable" ]; then /bin/bash -c "${5%%;*}"; exit 0; fi
-    # 읽기만 뚫린 샌드박스: 뒤 절반(canary 읽기)만 실행한다
-    if [ -e "$pkg/readable" ]; then exec /bin/bash -c "${5#*; }"; fi
+    # 네트워크만 뚫린 샌드박스: 가운데(루프백 접속)만 실행하고 통과를 알린다
+    if [ -e "$pkg/networked" ]; then s=${5#*; }; /bin/bash -c "${s%%; *}"; exit 0; fi
+    # 읽기만 뚫린 샌드박스: 마지막(canary 읽기)만 실행한다
+    if [ -e "$pkg/readable" ]; then exec /bin/bash -c "${5##*; }"; fi
     exit 0 ;;
 esac
 cp "$3" "$pkg/settings.json"

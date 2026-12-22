@@ -1,5 +1,5 @@
 #!/bin/sh
-# 실제 srt로 `bot-guard run`의 격리를 확인한다 (bot-guard #11)
+# 실제 srt로 `bot-guard run`의 격리를 확인한다 (bot-guard #11, #14)
 # 사용: SRT_PKG=<srt 패키지 디렉터리> NODE_BIN=<node> BOT_GUARD=<실행 파일> scripts/sandbox-launcher.sh
 # 가짜 토큰·가짜 환경 변수만 쓰고, 만든 파일은 끝나면 지운다.
 set -u
@@ -48,10 +48,13 @@ TOML
 }
 policy "$ROOT/policy.toml" '"example.com"'
 policy "$ROOT/no-net.toml" ''
+policy "$ROOT/github.toml" '"github.com"'
 
 export DEMO_TOKEN=$FAKE_ENV
 
-run() { (cd "$WS" && "$BOT_GUARD" run --policy "$ROOT/policy.toml" -- "$@" </dev/null 2>&1); }
+# run_with <정책> <명령...>. 표준 오류는 실행 기록과 경고가 섞이므로 $ROOT/err로 보낸다
+run_with() { p=$1; shift; (cd "$WS" && "$BOT_GUARD" run --policy "$ROOT/$p.toml" -- "$@" </dev/null 2>"$ROOT/err"); }
+run() { run_with policy "$@"; }
 sh_run() { run /bin/sh -c "$1"; }
 
 # check <이름> <기대> <실제>
@@ -64,6 +67,7 @@ check() {
 out=$(sh_run 'echo started')
 if [ "$out" != started ]; then
   printf 'FAIL 샌드박스 실행: %s\n' "$out"
+  cat "$ROOT/err"
   exit 1
 fi
 
@@ -96,21 +100,44 @@ check "/tmp/claude 쓰기" 거부 "$a"
 
 # 확인하는 것은 네트워크 허용 목록이라 인증서는 검증하지 않는다(-k). 검증하면 인증서 오류가 「거부」로 보인다.
 # macOS의 srt는 시스템 신뢰 서비스를 막아 /etc/ssl/cert.pem에 루트가 없는 서버는 검증에 실패한다
-http() { run curl -sSk -m 15 -o /dev/null -w '%{http_code}' "$1"; }
-code=$(http https://example.com)
-case $code in *200) a=200 ;; *) a=거부; printf 'curl 출력: %s\n' "$code" ;; esac
-check "허용 도메인 https" 200 "$a"
+# status <정책> <curl -w 형식> <curl 인자...>
+status() { p=$1; format=$2; shift 2; run_with "$p" curl -sk -m 15 -o /dev/null -w "$format" "$@" | tail -n 1; }
+
+# 허용 도메인의 CONNECT가 통과하지 않으면 뒤의 「거부」는 차단의 증거가 아니다
+code=$(status policy '%{http_connect}' https://example.com)
+check "허용 도메인 CONNECT(대조)" 200 "$code"
+if [ "$code" != 200 ]; then
+  cat "$ROOT/err"
+  exit 1
+fi
+check "허용 도메인 https" 200 "$(status policy '%{http_code}' https://example.com)"
 
 for url in https://example.org http://example.com; do
-  code=$(http "$url" | tail -n 1)
-  case $code in *200) a=접속됨 ;; *) a=거부 ;; esac
+  case $(status policy '%{http_code}' "$url") in *200) a=접속됨 ;; *) a=거부 ;; esac
   check "$url" 거부 "$a"
 done
 
-code=$( (cd "$WS" && "$BOT_GUARD" run --policy "$ROOT/no-net.toml" -- \
-  curl -sSk -m 15 -o /dev/null -w '%{http_code}' https://example.com </dev/null 2>&1) | tail -n 1)
-case $code in *200) a=접속됨 ;; *) a=거부 ;; esac
-check "domains = []에서 https" 거부 "$a"
+check "https://github.com" 403 "$(status policy '%{http_connect}' https://github.com)"
+check "domains = []에서 github.com" 403 "$(status no-net '%{http_connect}' https://github.com)"
+check "domains = []에서 example.com" 403 "$(status no-net '%{http_connect}' https://example.com)"
+check "domains = []에서 프록시 없이" 000 "$(status no-net '%{http_code}' --noproxy '*' https://1.1.1.1)"
+
+# 거부는 종료 코드만 보면 다른 이유의 125와 구분되지 않아 거부 코드까지 본다
+run_with github true >/dev/null
+status_code=$?
+refused=$(tail -n 1 "$ROOT/err" | sed -n 's/^bot-guard: refused: \([a-z_]*\):.*/\1/p')
+check "github.com 정책" "125 policy_domain" "$status_code $refused"
+
+out=$(run /usr/bin/env)
+record=$(grep '^bot-guard: run: ' "$ROOT/err" | head -n 1)
+case $out in *PATH=*) a=출력됨 ;; *) a=없음 ;; esac
+check "env 출력의 PATH(대조)" 출력됨 "$a"
+case $out in *"$FAKE_ENV"*) a=있음 ;; *) a=없음 ;; esac
+check "env 출력의 가짜 비밀값" 없음 "$a"
+case $record in *'"domains":["example.com:443"]'*) a=있음 ;; *) a=없음 ;; esac
+check "실행 기록의 허용 도메인" 있음 "$a"
+case $record in *"$FAKE_ENV"*) a=있음 ;; *) a=없음 ;; esac
+check "실행 기록의 가짜 비밀값" 없음 "$a"
 
 out=$(sh_run 'printf "%s" "${DEMO_TOKEN:-}"')
 case $out in *"$FAKE_ENV"*) a=넘어감 ;; *) a=없음 ;; esac

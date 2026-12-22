@@ -48,6 +48,8 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 | `src/exec/handlers/` | 허용 목록, 핸들러(이슈, PR, promote, IP 차단) | 계획 |
 | `src/sandbox/`, `src/main.rs` | `bot-guard run`, 정책 해석과 검사, srt 백엔드 | 있음 |
 | `testdata/sandbox/` | 정책 예시, 테스트용 가짜 srt | 있음 |
+| `scripts/sandbox-escape.sh` | srt를 직접 부르는 탈출 시험 | 있음 |
+| `scripts/sandbox-connect.mjs` | 프록시에 호스트 바이트를 그대로 보내는 시험용 클라이언트 | 있음 |
 | `scripts/sandbox-launcher.sh` | 실제 srt로 런처의 격리 확인 | 있음 |
 | `src/proxy/` | 읽기 전용 도구 프록시와 MCP 노출 | 계획 |
 | `guard.toml.example` | 동작 허용 목록 예시 | 계획 |
@@ -83,7 +85,20 @@ bot-guard run --policy <파일> -- <명령> [인자...]
 - Linux에서 3번 이상 파일 디스크립터가 상속되면 거부한다. 부르는 쪽이 닫고 띄운다(GitHub Actions 러너는 물려준다)
 - macOS에서 srt는 시스템 신뢰 서비스를 막는다. 루트가 `/etc/ssl/cert.pem`에 없는 서버는 샌드박스 안에서 인증서 검증에 실패한다(GitHub macOS 26.7 러너의 `example.com`에서 확인, 읽기 경로를 더해도 같음)
 - 표준 입력은 파이프나 `/dev/null`로 준다. 명령이 새 프로세스 그룹에서 돌아 터미널 입력을 받지 못한다
-- 계약 전체(값 규칙, 호스트 검사, 거부 코드)는 [설계 문서](docs/design/tasks/bg-11.md)
+- 명령을 띄우기 전에 읽기, 쓰기, 루프백 접속이 막히는지 확인한다. 허용 목록이 비어도 같다
+- `network.domains`에 `github.com`, `githubusercontent.com`과 그 하위 도메인을 적으면 `policy_domain`으로 거부한다. GitHub 조회는 도구 프록시를 거친다(프록시는 아직 없음)
+- 계약 전체(값 규칙, 호스트 검사, 거부 코드)는 설계 문서 [bg-11](docs/design/tasks/bg-11.md), [bg-14](docs/design/tasks/bg-14.md)
+
+런처의 표준 오류 줄은 모두 `bot-guard: `로 시작한다.
+
+```text
+bot-guard: run: {"v":1,"env":["CLAUDE_CODE_TMPDIR","LANG","PATH","TMPDIR"],"domains":["api.example.com:443"]}
+```
+
+- `run:` 줄은 명령을 띄우기 직전의 실행 기록이다. 넘긴 환경 변수 이름과 허용 도메인만 적고 값과 명령 인자는 적지 않는다. srt가 샌드박스 안에서 더하는 변수는 없다
+- 명령도 표준 오류를 함께 쓰므로 처음 나온 `run:` 줄만 런처의 기록이다
+- 기록을 쓰지 못하면 `record_io`로 거부한다. 호출자가 표준 오류를 `/dev/null`로 보내거나 닫으면 기록이 사라지고 런처는 알 수 없다. 보관은 부르는 쪽이 한다
+- `env.pass`에 이름에 `TOKEN`, `KEY`, `SECRET`이 든 변수가 있으면 `warning:` 줄을 남기고 실행한다. macOS는 런처 환경에 남은 비밀 이름도 경고한다
 
 정책 파일(`testdata/sandbox/policy.toml`). 모든 필드가 필수이고 모르는 필드는 거부한다.
 
@@ -236,6 +251,8 @@ cargo test --all-targets --locked
 - 샌드박스 후보 srt 0.0.84의 탈출 시나리오를 macOS와 ubuntu-latest 러너에서 돌렸다(`docs/sandbox-decision.md`)
 - `scripts/sandbox-launcher.sh`를 macOS arm64와 Ubuntu 24.04 arm64 가상 머신에서 돌렸다. x86_64 Linux는 CI에서 확인한다. 실제 운영 호스트와 다른 배포판은 확인하지 못했다
 - Ubuntu의 AppArmor 사용자 네임스페이스 제한이 켜져 있으면 `backend_probe`로 거부한다. 운영 호스트의 조건은 #12에서 정한다
+- macOS에서는 샌드박스 안 명령이 같은 사용자 프로세스의 환경 변수 값을 읽는다. 런처는 경고만 하고 막지 못한다(#13). 변경 토큰을 환경 변수로 가진 프로세스와 에이전트를 같은 사용자로 돌리지 않는다
+- UDP·ICMP 접속, DNS 질의를 통한 유출, 허용 도메인 안의 유출(도메인 프런팅)은 막는지 확인하지 않았다
 - `cargo test`는 가짜 srt를 쓴다. 통과해도 격리를 확인한 것이 아니다
 - 런처가 SIGKILL로 죽으면 명령이 남는다. 감독 프로세스가 cgroup이나 컨테이너 단위로 끝내야 한다
 - macOS에서 명령이 새 세션을 만들어 프로세스 그룹을 벗어나는 경우의 정리는 확인하지 못했다
