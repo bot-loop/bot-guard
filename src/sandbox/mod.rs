@@ -31,21 +31,6 @@ fn warn_secret_names(policy: &Resolved) {
             ));
         }
     }
-    // Seatbelt 안에서는 같은 사용자 프로세스의 환경 변수가 읽힌다
-    #[cfg(target_os = "macos")]
-    {
-        let mut names: Vec<String> = std::env::vars_os()
-            .map(|(name, _)| name.to_string_lossy().into_owned())
-            .filter(|n| policy::looks_secret(n) && policy.env.iter().all(|(k, _)| k != n))
-            .collect();
-        if !names.is_empty() {
-            names.sort();
-            warn(&format!(
-                "macOS에서는 샌드박스 안 명령이 같은 사용자 프로세스의 환경 변수를 읽을 수 있습니다. 런처 환경의 비밀 이름: {}",
-                names.join(", ")
-            ));
-        }
-    }
 }
 
 /// 런처의 거부. 이 값이 나오면 명령은 실행되지 않았다.
@@ -100,6 +85,32 @@ fn refuse_root() -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Seatbelt 안의 명령은 같은 사용자 프로세스의 환경 변수를 읽는다. 런처도 그 가운데 하나다.
+#[cfg(target_os = "macos")]
+fn refuse_launcher_secrets(policy: &Resolved) -> Result<(), Refusal> {
+    let mut names: Vec<String> = std::env::vars_os()
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .filter(|n| policy::looks_secret(n) && policy.env.iter().all(|(k, _)| k != n))
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    names.sort();
+    Err(Refusal::new(
+        "launcher_env",
+        format!(
+            "macOS에서는 샌드박스 안 명령이 런처의 환경 변수를 읽습니다. env -u로 지우고 부르십시오: {}",
+            names.join(", ")
+        ),
+    ))
+}
+
+/// Linux는 PID 네임스페이스가 갈라져 있어 런처의 환경이 보이지 않는다. 늘 Ok.
+#[cfg(not(target_os = "macos"))]
+fn refuse_launcher_secrets(_: &Resolved) -> Result<(), Refusal> {
+    Ok(())
+}
+
 /// 성공하면 종료 코드. Err이면 명령을 띄우지 않았다.
 pub fn run(policy_file: &Path, command: &[String]) -> Result<u8, Refusal> {
     refuse_root()?;
@@ -117,6 +128,7 @@ pub fn run(policy_file: &Path, command: &[String]) -> Result<u8, Refusal> {
         home: home.as_deref(),
         env: &|name| std::env::var_os(name),
     })?;
+    refuse_launcher_secrets(&resolved)?;
     warn_secret_names(&resolved);
     let backend: Box<dyn Backend> = match resolved.kind {
         BackendKind::Srt => Box::new(srt::Srt::new(&resolved)),

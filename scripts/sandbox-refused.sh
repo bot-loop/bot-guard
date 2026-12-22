@@ -1,5 +1,5 @@
 #!/bin/sh
-# 샌드박스를 띄울 수 없는 상태에서 런처가 거부하는지 확인한다 (bot-guard #12)
+# 샌드박스를 띄울 수 없는 상태에서 런처가 거부하는지 확인한다 (bot-guard #12, #13)
 # 사용: SRT_PKG=... NODE_BIN=... BOT_GUARD=... scripts/sandbox-refused.sh <이름> <실행 | 거부 줄에서 "refused: " 뒤의 앞부분>
 # 호스트 설정은 바꾸지 않고 지금 상태에서 한 번 부른다.
 set -u
@@ -33,7 +33,9 @@ package_dir = "$SRT_PKG"
 node = "$NODE_BIN"
 TOML
 
-(cd "$WS" && "$BOT_GUARD" run --policy "$ROOT/policy.toml" -- /usr/bin/touch "$WS/ran" </dev/null 2>"$ROOT/err")
+# 부른 셸에 비밀 이름이 있으면 macOS의 런처가 다른 이유로 거부하므로 환경을 비우고 부른다
+(cd "$WS" && env -i HOME="$HOME" PATH="$PATH" \
+  "$BOT_GUARD" run --policy "$ROOT/policy.toml" -- /usr/bin/touch "$WS/ran" </dev/null 2>"$ROOT/err")
 status=$?
 last=$(tail -n 1 "$ROOT/err")
 if [ -e "$WS/ran" ]; then ran=실행됨; else ran=실행안됨; fi

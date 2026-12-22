@@ -112,11 +112,13 @@ TOML
 policy "$ROOT/policy.toml" "\"127.0.0.1:$proxy_port\""
 policy "$ROOT/no-net.toml" ''
 
-# run <정책> <명령...>. 표준 오류는 실행 기록과 경고가 섞이므로 $ROOT/err로 보낸다
+# run <정책> <명령...>. 표준 오류는 실행 기록과 경고가 섞이므로 $ROOT/err로 보낸다.
+# 부른 셸에 비밀 이름이 있으면 macOS의 런처가 거부하므로 환경을 비우고 부른다
 run() {
   p=$1
   shift
-  (cd "$WS" && "$BOT_GUARD" run --policy "$p" -- "$@" </dev/null 2>"$ROOT/err")
+  (cd "$WS" && env -i HOME="$HOME" PATH="$PATH" \
+    "$BOT_GUARD" run --policy "$p" -- "$@" </dev/null 2>"$ROOT/err")
 }
 # call <정책> <noproxy 값>. 응답 본문 뒤 줄에 상태 코드
 call() {

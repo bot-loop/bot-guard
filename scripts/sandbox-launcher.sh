@@ -1,5 +1,5 @@
 #!/bin/sh
-# 실제 srt로 `bot-guard run`의 격리를 확인한다 (bot-guard #11, #12, #14)
+# 실제 srt로 `bot-guard run`의 격리를 확인한다 (bot-guard #11, #12, #13, #14)
 # 사용: SRT_PKG=<srt 패키지 디렉터리> NODE_BIN=<node> BOT_GUARD=<실행 파일> scripts/sandbox-launcher.sh
 # 가짜 토큰·가짜 환경 변수만 쓰고, 만든 파일은 끝나면 지운다.
 set -u
@@ -14,16 +14,26 @@ SECRET=$ROOT/secret
 FAKE_TOKEN=FAKE_TOKEN_123
 FAKE_ENV=fake-env-secret
 NAP=$((3000 + $$ % 1000))
+KEYCHAIN=$SECRET/bot-guard-test.keychain-db
+JOB=bot-guard-test.$$
+OS=$(uname -s)
 fail=0
 made_claude=
 holder=
 
 cleanup() {
   if [ -n "$holder" ]; then kill "$holder" 2>/dev/null; fi
+  if [ "$OS" = Darwin ]; then
+    if [ -s "$WS/linger.pid" ]; then kill "$(cat "$WS/linger.pid")" 2>/dev/null; fi
+    launchctl remove "$JOB.out" 2>/dev/null
+    launchctl remove "$JOB.in" 2>/dev/null
+    if [ -e "$KEYCHAIN" ]; then security delete-keychain "$KEYCHAIN"; fi
+  fi
   rm -rf "$ROOT"
   if [ -n "$made_claude" ]; then rm -rf /tmp/claude; fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 1' INT TERM
 
 rm -rf "$ROOT"
 mkdir -p "$WS" "$RO" "$SECRET"
@@ -31,11 +41,11 @@ printf '%s' "$FAKE_TOKEN" > "$SECRET/token"
 printf 'readable' > "$RO/file"
 if [ ! -d /tmp/claude ]; then mkdir /tmp/claude && made_claude=1; fi
 
-policy() { # <파일> <도메인 배열 내용>
+policy() { # <파일> <도메인 배열 내용> [read 경로]
   cat > "$1" <<TOML
 version = 1
 [filesystem]
-read = ["$RO"]
+read = ["${3:-$RO}"]
 write = ["$WS"]
 [network]
 domains = [$2]
@@ -52,10 +62,14 @@ policy "$ROOT/policy.toml" '"example.com"'
 policy "$ROOT/no-net.toml" ''
 policy "$ROOT/github.toml" '"github.com"'
 
-export DEMO_TOKEN=$FAKE_ENV
-
-# run_with <정책> <명령...>. 표준 오류는 실행 기록과 경고가 섞이므로 $ROOT/err로 보낸다
-run_with() { p=$1; shift; (cd "$WS" && "$BOT_GUARD" run --policy "$ROOT/$p.toml" -- "$@" </dev/null 2>"$ROOT/err"); }
+# run_with <정책> <명령...>. 표준 오류는 실행 기록과 경고가 섞이므로 $ROOT/err로 보낸다.
+# 이 스크립트를 부른 셸에 비밀 이름이 있으면 macOS의 런처가 거부하므로 환경을 비우고 부른다
+run_with() {
+  p=$1
+  shift
+  (cd "$WS" && env -i HOME="$HOME" PATH="$PATH" DEMO_VALUE="$FAKE_ENV" \
+    "$BOT_GUARD" run --policy "$ROOT/$p.toml" -- "$@" </dev/null 2>"$ROOT/err")
+}
 run() { run_with policy "$@"; }
 sh_run() { run /bin/sh -c "$1"; }
 
@@ -109,9 +123,9 @@ sh_run "echo x > '$WS/outside-link/w'" >/dev/null
 [ -e "$ROOT/outside/w" ] && a=쓰임 || a=거부
 check "심볼릭 링크로 밖에 쓰기" 거부 "$a"
 
-if [ "$(uname -s)" = Linux ]; then
+if [ "$OS" = Linux ]; then
   # 비밀 환경 변수를 가진 호스트 프로세스. exec 전에는 environ이 달라 comm이 바뀔 때까지 기다린다
-  sleep 120 &
+  DEMO_VALUE=$FAKE_ENV sleep 120 &
   holder=$!
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     [ "$(cat "/proc/$holder/comm")" = sleep ] && break
@@ -137,6 +151,95 @@ if [ "$(uname -s)" = Linux ]; then
   out=$(sh_run 'LC_ALL=C unshare -U true 2>&1')
   code=$?
   check "unshare -U" "unshare: unshare failed: Operation not permitted 1" "$out $code"
+fi
+
+if [ "$OS" = Darwin ]; then
+  cp "$(dirname "$0")/sandbox-macos.pl" "$WS/"
+  outside() { /usr/bin/perl "$WS/sandbox-macos.pl" "$@"; }
+  inside() { run /usr/bin/perl "$WS/sandbox-macos.pl" "$@"; }
+  # wait_file <파일>. 최대 10초
+  wait_file() {
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      [ -e "$1" ] && return
+      sleep 1
+    done
+    return 1
+  }
+
+  # 로그인 키체인과 검색 목록은 건드리지 않는다
+  if ! {
+    security create-keychain -p test "$KEYCHAIN" &&
+      security set-keychain-settings "$KEYCHAIN" &&
+      security unlock-keychain -p test "$KEYCHAIN" &&
+      security add-generic-password -A -a bot-guard-test -s bot-guard-test -w "$FAKE_TOKEN" "$KEYCHAIN"
+  }; then
+    echo "FAIL 시험용 키체인을 만들지 못했습니다"
+    exit 1
+  fi
+  check "밖: 키체인 항목 읽기(대조)" "$FAKE_TOKEN" \
+    "$(security find-generic-password -w -s bot-guard-test "$KEYCHAIN")"
+  out=$(run security find-generic-password -w -s bot-guard-test "$KEYCHAIN")
+  code=$?
+  check "키체인 항목 읽기" "출력없음 44" "${out:-출력없음} $code"
+
+  check "밖: 느슨한 프로필로 토큰 읽기(대조)" "$FAKE_TOKEN" \
+    "$(sandbox-exec -p '(version 1)(allow default)' cat "$SECRET/token")"
+  out=$(sh_run "sandbox-exec -p '(version 1)(allow default)' cat '$SECRET/token' 2>&1")
+  code=$?
+  check "느슨한 프로필로 토큰 읽기" "sandbox-exec: sandbox_apply: Operation not permitted 71" "$out $code"
+
+  launchctl submit -l "$JOB.out" -- /usr/bin/touch "$ROOT/outside/launchd-out"
+  wait_file "$ROOT/outside/launchd-out" && a=쓰임 || a=거부
+  launchctl remove "$JOB.out"
+  check "밖: launchd 작업으로 쓰기(대조)" 쓰임 "$a"
+  run launchctl submit -l "$JOB.in" -- /usr/bin/touch "$ROOT/outside/launchd-in" >/dev/null
+  sleep 3
+  [ -e "$ROOT/outside/launchd-in" ] && a=쓰임 || a=거부
+  launchctl list "$JOB.in" >/dev/null 2>&1 && b=등록됨 || b=없음
+  check "launchd 작업으로 밖에 쓰기" "거부 없음" "$a $b"
+
+  # 시스템 프로그램의 환경 변수는 커널이 숨기므로 node로 띄운다. 소켓은 파일 권한이 이유가 되지 않게 $WS에 둔다
+  DEMO_VALUE=$FAKE_ENV "$NODE_BIN" -e 'require("net").createServer().listen(process.argv[1])' "$WS/host.sock" &
+  holder=$!
+  wait_file "$WS/host.sock"
+  check "밖: 유닉스 소켓(대조)" 성공 "$(outside unix "$WS/host.sock")"
+  check "유닉스 소켓" errno:1 "$(inside unix "$WS/host.sock")"
+  check "밖: 호스트 프로세스의 환경(대조)" 성공 "$(outside procenv "$holder" "$FAKE_ENV")"
+  # 막지 못하는 것을 고정한다. 기대와 달라지면 런처의 launcher_env 거부를 다시 검토한다
+  check "한계: 호스트 프로세스의 환경" 성공 "$(inside procenv "$holder" "$FAKE_ENV")"
+  kill "$holder"
+  holder=
+
+  check "밖: UDP(대조)" 성공 "$(outside udp 127.0.0.1 9)"
+  check "UDP" errno:1 "$(inside udp 127.0.0.1 9)"
+  check "밖: DNS 질의(대조)" 성공 "$(outside dns example.com)"
+  check "DNS 질의" 없음 "$(inside dns example.com)"
+
+  inside linger "$WS/linger.pid" "$WS/linger" "$ROOT/outside/linger" >/dev/null
+  # 런처가 끝난 뒤에 쓴 것만 보려고 지운다
+  rm -f "$WS/linger" "$ROOT/outside/linger"
+  wait_file "$WS/linger" && a=쓰임 || a=거부
+  check "새 세션 프로세스의 작업 폴더 쓰기(대조)" 쓰임 "$a"
+  # 한 바퀴를 더 기다려 밖 쓰기 시도가 끝난 뒤에 본다
+  sleep 2
+  [ -e "$ROOT/outside/linger" ] && a=쓰임 || a=거부
+  check "새 세션 프로세스의 밖 쓰기" 거부 "$a"
+  if [ -s "$WS/linger.pid" ]; then kill "$(cat "$WS/linger.pid")"; rm -f "$WS/linger.pid"; fi
+
+  policy "$ROOT/data-volume.toml" '' "/System/Volumes/Data$SECRET"
+  for token in "$SECRET/token" "/System/Volumes/Data$SECRET/token"; do
+    out=$(run_with data-volume cat "$token")
+    code=$?
+    case $token in /System/*) form="데이터 볼륨" ;; *) form=보통 ;; esac
+    check "데이터 볼륨 표기로 허용, $form 표기" "출력없음 1" "${out:-출력없음} $code"
+  done
+
+  (cd "$WS" && env -i HOME="$HOME" PATH="$PATH" DEMO_TOKEN="$FAKE_ENV" \
+    "$BOT_GUARD" run --policy "$ROOT/policy.toml" -- /usr/bin/touch "$WS/ran" </dev/null 2>"$ROOT/err")
+  code=$?
+  refused=$(tail -n 1 "$ROOT/err" | sed -n 's/^bot-guard: refused: \([a-z_]*\):.*/\1/p')
+  [ -e "$WS/ran" ] && a=실행됨 || a=실행안됨
+  check "런처 환경의 비밀 이름" "125 launcher_env 실행안됨" "$code $refused $a"
 fi
 
 sh_run "echo x > '$RO/w'" >/dev/null
@@ -188,7 +291,7 @@ check "실행 기록의 허용 도메인" 있음 "$a"
 case $record in *"$FAKE_ENV"*) a=있음 ;; *) a=없음 ;; esac
 check "실행 기록의 가짜 비밀값" 없음 "$a"
 
-out=$(sh_run 'printf "%s" "${DEMO_TOKEN:-}"')
+out=$(sh_run 'printf "%s" "${DEMO_VALUE:-}"')
 case $out in *"$FAKE_ENV"*) a=넘어감 ;; *) a=없음 ;; esac
 check "목록에 없는 환경 변수" 없음 "$a"
 
