@@ -20,6 +20,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --all-targets --locked
+      - if: runner.os == 'Linux'
+        run: sh scripts/pins.sh --check
   deny:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use bot_guard::approval::{Approval, card_canonical};
+use bot_guard::approval::{ActionDefs, Approval, card_canonical};
 use bot_guard::config::{ApprovalConfig, GuardConfig};
 use bot_guard::exec::handlers::{ExecuteError, Handler, Observation, Resolver};
 use bot_guard::exec::{Executor, Notifier, Row, create_store};
@@ -44,6 +44,17 @@ pub fn envelope(proposal_id: &str, nonce: char) -> Vec<u8> {
 
 pub fn envelope_approved_at(proposal_id: &str, nonce: char, approved_at: i64) -> Vec<u8> {
     common::sign(payload(proposal_id, nonce, approved_at).as_bytes())
+}
+
+/// 정의에 맞는 카드 해시를 채우고 서명한 봉투. `payload`의 `card_sha256`은 덮어쓴다.
+pub fn sealed(defs: &ActionDefs, mut payload: serde_json::Value) -> Vec<u8> {
+    payload["card_sha256"] = "0".repeat(64).into();
+    let approval: Approval = serde_json::from_value(payload.clone()).unwrap();
+    let def = defs
+        .get(&approval.action, &approval.action_type_version)
+        .unwrap();
+    payload["card_sha256"] = common::card_sha256(&card_canonical(&approval, def).unwrap()).into();
+    common::sign(payload.to_string().as_bytes())
 }
 
 pub fn nonce(c: char) -> String {

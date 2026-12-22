@@ -42,11 +42,14 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 | `deny.toml` | cargo-deny 설정(라이선스, 취약점 공지, 출처, 중복 버전) | 있음 |
 | `src/lib.rs` | 크레이트 루트 | 있음 |
 | `src/approval/` | 승인 문서 해석과 ed25519 검증 | 있음 |
-| `src/config.rs` | `guard.toml`의 `[approval]` 절(공개 키, 승인자 수, 유효 기간) | 있음 |
+| `src/config.rs` | `guard.toml`의 `[approval]` 절(공개 키, 승인자 수, 유효 기간)과 `[exec]` 절(허용 목록) | 있음 |
+| `src/actions/` | 고정한 `ontology` 액션 정의 해석, 파라미터 검사, `execute` 단계 규칙, CIDR | 있음 |
+| `defs/` | 고정한 `ontology` 커밋과 거기서 만든 `actions.json` | 있음 |
+| `scripts/pins.sh` | `defs/actions.json` 생성과 대조(`--check`) | 있음 |
 | `testdata/approval/v2/vectors.json` | `bot-approval#12`와 공유하는 테스트 벡터(원본) | 있음 |
-| `src/exec/` | 승인 1회 실행 저장소, 재시작 처리, 핸들러 trait | 있음 |
+| `src/exec/` | 승인 1회 실행 저장소, 재시작 처리, 허용 목록(`allow.rs`), 핸들러 trait | 있음 |
 | `migrations/` | 실행 저장소 SQLite 스키마 | 있음 |
-| `src/exec/handlers/` | 허용 목록, 핸들러(이슈, PR, promote, IP 차단) | 계획 |
+| `src/exec/handlers/` | 핸들러(이슈, PR, promote, IP 차단) | 계획 |
 | `src/sandbox/`, `src/main.rs` | `bot-guard run`, 정책 해석과 검사, srt 백엔드 | 있음 |
 | `testdata/sandbox/` | 정책 예시, 테스트용 가짜 srt | 있음 |
 | `scripts/sandbox-escape.sh` | srt를 직접 부르는 탈출 시험 | 있음 |
@@ -57,7 +60,7 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 | `src/proxy/` | 읽기 전용 도구 프록시(`bot-guard proxy`). MCP 노출은 #19 | 있음 |
 | `testdata/proxy/` | 프록시 설정 예시. 가장 작은 `proxy.toml`, GitHub 도구 아홉 개를 둔 `github.toml` | 있음 |
 | `scripts/proxy-sandbox.sh` | 실제 srt 안에서 프록시에만 닿는지 확인 | 있음 |
-| `guard.toml.example` | 동작 허용 목록 예시 | 계획 |
+| `guard.toml.example` | `[approval]`과 `[exec]` 설정 예시 | 있음 |
 | `docs/decisions/` | 샌드박스 방식 결정 등 | 계획 |
 
 ## 권한 경계
@@ -305,8 +308,8 @@ payload(필드 15개 모두 필수, 키 순서·공백은 검증 결과와 무�
 - 첨부 `name`은 `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`에 서로 다름, `sha256`은 소문자 16진 64자, `size`는 1~1048576
 - 정책 승인: `policy:`로 시작하는 승인자가 있으면 승인자는 한 명, `action`은 `post_review_comment`, 값은 `policy:<action>@<action_type_version>`
 - 검증기는 실행기가 고정한 액션 유형 정의(`ApprovalConfig.actions`)로 카드를 다시 만들어 `card_sha256`과 대조한다. 정책 승인 문서도 같다. 카드 정규 표현은 [설계 문서](docs/design/tasks/bg-v2x.md)의 「카드 정규 표현」
-- 정의 파일에서 `ActionDefs`를 채우는 코드는 아직 없다(#4). `guard.toml`로 만든 설정은 비어 있어 모든 승인을 `unknown_action_type`으로 거부한다
-- 파라미터 타입·범위·필수 여부의 정의 대조, 첨부 바이트 비교, 정책 승인 문서의 실행 거부는 실행기 몫(아직 없음)
+- `GuardConfig`는 `ActionDefs`를 실행 파일에 넣은 `defs/actions.json`으로 채운다. 거기에 없는 버전은 `unknown_action_type`이다
+- 파라미터 타입·범위·필수 여부의 정의 대조와 정책 승인 문서의 실행 거부는 「허용 목록」이 한다. 첨부 바이트 비교는 아직 없다(#25)
 
 검사 순서와 오류 코드(앞에서 실패하면 뒤는 돌리지 않음):
 
@@ -344,6 +347,46 @@ public_key = "<base64url 무패딩 32바이트>"
 - 키 여러 개 허용(교체 기간). 키를 지우면 폐기
 - 같은 `id` 두 번, 32바이트 아님, 약한 공개 키, 모르는 필드, 키 없음, `min_approvers` 0, `max_ttl_secs` 0은 설정 오류
 
+## 허용 목록
+
+`exec::Allowlist`가 승인 검증과 선점 사이에서 실행해도 되는 승인인지 정한다. 계약은 `docs/design/v0.1-executor.md`의 #4 절. 예시는 `guard.toml.example`.
+
+| 키 | 규칙 |
+|---|---|
+| `exec.allow` | 0~64개. `(action, version)`이 겹치지 않음 |
+| `allow.version` | `defs/actions.json`에 있는 버전. 정의의 `executor`가 `guard` |
+| `allow.targets` | 1~64개, 각 1~1024바이트. 전체 일치, 또는 맨 끝의 `*` 하나로 앞부분 일치. `"*"`는 모든 대상 |
+| `allow.approvals` | 정의의 `submission.approvals` 이상 16 이하 |
+| `exec.lists.<이름>` | 정의의 `config.<이름>`. 문자열 0~1024개, 각 1~1024바이트, 겹치지 않음 |
+| `exec.windows.<이름>` | `start`, `end`는 시간대가 있는 TOML 날짜·시각이고 `start < end`. 금지 시간이 없으면 `<이름> = []` |
+
+- 핸들러 이름은 정의의 `effect.handler`에서 읽음. `guard.toml`에 적지 않음
+- 허용한 액션이 가리키는 목록, 시간대, 규칙, 핸들러가 하나라도 없으면 `Allowlist`를 만들지 않음(`ConfigError::BadExec`)
+- `cidr_disjoint`가 읽는 목록(`never_block`)은 비어 있으면 설정 오류
+
+검사 순서와 거부 코드(`Refusal::NotAllowed`). 거부는 승인을 소모하지 않음.
+
+| 순서 | 검사 | 코드 |
+|---|---|---|
+| 1 | `policy:` 승인자가 없음 | `policy_approval` |
+| 2 | `(action, action_type_version)`이 허용 목록에 있음 | `action_not_listed` |
+| 3 | 승인자 수가 `approvals` 이상 | `too_few_approvers` |
+| 4 | 유효 기간이 정의의 `expires_in` 이하 | `validity_too_long` |
+| 5 | `bound_sha`의 유무가 정의의 `bind_sha`와 맞음 | `bound_sha_unexpected`, `bound_sha_missing` |
+| 6 | `target`이 정의의 `target.param` 값과 같음 | `target_param_mismatch` |
+| 7 | `target`이 `targets` 가운데 하나에 맞음 | `target_not_listed` |
+| 8 | 파라미터 값 | `param_unknown`, `param_missing`, `param_type`, `param_format`, `param_range`, `param_not_listed`, `param_attachment` |
+| 9 | `execute` 단계 규칙 | `validation:<규칙 id>` |
+
+- 되읽기는 허용 목록을 보지 않음. 허용 목록에서 뺀 버전도 이미 실행한 건은 정의와 핸들러가 남아 있으면 확정함
+
+### 액션 정의 고정
+
+- `defs/ontology-commits.txt`에 `ontology` main의 커밋을 한 줄에 하나 적고 `sh scripts/pins.sh`로 `defs/actions.json`을 만듦. 손으로 고치지 않음
+- `yq`(mikefarah 4)와 `jq` 1.7 이상, 네트워크가 필요함. 토큰은 필요 없음
+- CI의 ubuntu 작업이 `sh scripts/pins.sh --check`로 저장소의 파일과 다시 만든 파일을 견줌
+- 정의가 바뀌면 커밋을 더함. 앞 커밋은 그 버전으로 나간 승인이 모두 만료되고 `unknown` 행이 없어진 뒤에 지움. 먼저 지우면 저장한 봉투를 검증하지 못해 `envelope_unverifiable`로 남음
+
 ## 승인 1회 실행
 
 `exec::Executor`가 승인 하나를 SQLite에 선점한 뒤에만 바깥 시스템을 부른다. 계약은 `docs/design/tasks/bg-5.md`. 운영용 핸들러와 `bot-guard exec` 명령은 아직 없다.
@@ -372,6 +415,7 @@ public_key = "<base64url 무패딩 32바이트>"
 cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --all-targets --locked
+sh scripts/pins.sh --check
 cargo deny --locked check
 ```
 
@@ -394,7 +438,7 @@ CI의 `deny` job이 cargo-deny 0.22.3으로 `deny.toml`을 검사한다. 실행 
 - 승인 문서 v2 검증은 macOS에서 `cargo fmt`, `clippy`, `test`(단위·벡터·proptest)로 확인했다
 - `ed25519-dalek` 3.0.0은 기본 기능만으로 `SigningKey::from_bytes`를 쓸 수 있다. `base64` 0.22의 `URL_SAFE_NO_PAD`는 패딩과 비정규 꼬리 비트를 거부한다(테스트로 확인)
 - `verify_strict`와 `verify`를 바꿔도 실패하는 테스트가 없다. 정상 공개 키로는 작은 위수 R 서명을 만들 수 없고, 약한 공개 키는 설정 단계에서 막기 때문이다. `verify_strict`는 이중 방어다
-- 카드 대조는 벡터의 시험 정의로만 확인했다. 실제 `ontology` 정의 파일에서 만든 정의는 없다
+- 카드 대조는 벡터의 시험 정의와 고정한 `ontology` 정의로 확인했다. 뒤쪽은 이 저장소가 만든 카드로 서명한 시험이고 `bot-approval`이 만든 카드와의 대조는 하지 못했다
 - `cargo deny check`는 CI(x86_64 Linux)에서만 돌렸다. 금지 라이선스, 취약점·unsound 공지, yanked 버전, git·다른 레지스트리·path 의존성을 하나씩 넣으면 실패하는 것을 임시 브랜치에서 확인했다(#10)
 - `deny` job은 PR과 main push에서만 돈다. 그 사이에 나온 취약점 공지는 다음 실행 때 드러난다
 - 버전을 적은 path 의존성은 `cargo deny check`에 걸리지 않는다. 저장소 안에 들어온 코드라 리뷰에서 본다
@@ -415,4 +459,7 @@ CI의 `deny` job이 cargo-deny 0.22.3으로 `deny.toml`을 검사한다. 실행 
 - 실제 에이전트(모델 호출 포함) 실행은 확인하지 못했다(#15)
 - 승인 1회 실행과 재시작 처리는 macOS에서 시험용 핸들러로 확인했다. 프로세스를 `abort`로 죽인 뒤 다시 여는 시험이며, 전원 차단 뒤 커밋이 남는지는 확인하지 못했다(SQLite의 `synchronous=EXTRA`, `fullfsync` 문서에 기댐)
 - 실제 GitHub·게이트웨이 되읽기와 대상별 `settle_secs`는 확인하지 못했다. 핸들러 이슈에서 정한다
-- 실행기 명령(`bot-guard exec`)과 허용 목록은 아직 없다
+- 허용 목록은 시험용 핸들러로 확인했다. 운영용 핸들러와 실행기 명령(`bot-guard exec`)은 아직 없다
+- 규칙 판정이 `ontology`의 Go 구현과 같은지는 확인하지 못했다. 공용 벡터가 아직 없다(`ontology#31`, `ontology#32`). 특수 대역 표와 금지 시간대의 모양은 이 저장소의 설계 문서에서 정한 값이다
+- `bot-approval`이 `bind_sha: none`인 액션의 `bound_sha`를 비우는지는 확인하지 못했다. 비우지 않으면 `bound_sha_unexpected`로 거부된다
+- 자기 승인은 확인하지 못한다. 승인 문서에 제안자가 없다. `bot-approval`이 맡는다
