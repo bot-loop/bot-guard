@@ -15,7 +15,7 @@ pub(super) struct Endpoint {
     pub(super) raw_only: bool,
 }
 
-const fn json(template: &'static str, query: &'static [&'static str]) -> Endpoint {
+const fn plain(template: &'static str, query: &'static [&'static str]) -> Endpoint {
     Endpoint {
         template,
         query: Some(query),
@@ -26,18 +26,18 @@ const fn json(template: &'static str, query: &'static [&'static str]) -> Endpoin
 const PAGE: &[&str] = &["per_page", "page"];
 
 pub(super) const ENDPOINTS: [Endpoint; 9] = [
-    json("/repos/{repo}/issues/{number}", &[]),
-    json("/repos/{repo}/issues/{number}/comments", PAGE),
-    json("/repos/{repo}/pulls/{number}", &[]),
-    json("/repos/{repo}/pulls/{number}/files", PAGE),
-    json("/repos/{repo}/pulls/{number}/comments", PAGE),
-    json("/repos/{repo}/pulls/{number}/reviews", PAGE),
+    plain("/repos/{repo}/issues/{number}", &[]),
+    plain("/repos/{repo}/issues/{number}/comments", PAGE),
+    plain("/repos/{repo}/pulls/{number}", &[]),
+    plain("/repos/{repo}/pulls/{number}/files", PAGE),
+    plain("/repos/{repo}/pulls/{number}/comments", PAGE),
+    plain("/repos/{repo}/pulls/{number}/reviews", PAGE),
     Endpoint {
         template: "/repos/{repo}/contents/{path}",
         query: Some(&["ref"]),
         raw_only: true,
     },
-    json("/repos/{repo}/git/trees/{ref}", &["recursive"]),
+    plain("/repos/{repo}/git/trees/{ref}", &["recursive"]),
     Endpoint {
         template: "/v1/queries/{query}",
         query: None,
@@ -257,6 +257,9 @@ mod tests {
         ] {
             let target = format!("/repos/o/r/contents/{path}");
             assert!(!row(contents).admits(&target), "{target}");
+        }
+        for target in ["/repos/o/r/contents", "/repos/o/r/contents?ref=main"] {
+            assert!(!row(contents).admits(target), "{target}");
         }
         let long = format!("/repos/o/r/contents/{}", "a/".repeat(2038) + "a");
         assert_eq!(long.len(), 4097);
