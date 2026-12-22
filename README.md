@@ -45,9 +45,10 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 | `src/config.rs` | `guard.toml`의 `[approval]` 절(공개 키, 승인자 수, 유효 기간)과 `[exec]` 절(허용 목록) | 있음 |
 | `src/actions/` | 고정한 `ontology` 액션 정의 해석, 파라미터 검사, `execute` 단계 규칙, CIDR | 있음 |
 | `defs/` | 고정한 `ontology` 커밋과 거기서 만든 `actions.json` | 있음 |
-| `scripts/pins.sh` | `defs/actions.json` 생성과 대조(`--check`) | 있음 |
+| `scripts/pins.sh` | `defs/actions.json`, `testdata/bot-record/span-keys.json` 생성과 대조(`--check`) | 있음 |
+| `testdata/bot-record/` | 고정한 `bot-record` 커밋과 그 스키마의 속성 이름 | 있음 |
 | `testdata/approval/v2/vectors.json` | `bot-approval#12`와 공유하는 테스트 벡터(원본) | 있음 |
-| `src/exec/` | 승인 1회 실행 저장소, 재시작 처리, 허용 목록(`allow.rs`), 핸들러 trait | 있음 |
+| `src/exec/` | 승인 1회 실행 저장소, 재시작 처리, 허용 목록(`allow.rs`), 공통 기록(`record.rs`), 핸들러 trait | 있음 |
 | `migrations/` | 실행 저장소 SQLite 스키마 | 있음 |
 | `src/exec/handlers/` | 핸들러(이슈, PR, promote, IP 차단) | 계획 |
 | `src/sandbox/`, `src/main.rs` | `bot-guard run`, 정책 해석과 검사, srt 백엔드 | 있음 |
@@ -78,7 +79,7 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 ## 다른 저장소와 연결
 
 - `bot-approval`: 승인 규칙을 적용하고 승인 문서에 서명한다. 서명 발급과 공개 키 배포는 `bot-loop/bot-approval#12`. bot-approval의 IP 차단 핸들러는 이 저장소로 옮긴다(#20)
-- `bot-record`: 실행 결과를 `schema/bot-record.yaml` 필수 속성을 갖춘 JSON으로 남기고 `reconcile` 기대 목록에 등록한다
+- `bot-record`: 실행 결과를 `schema/bot-record.yaml` 필수 속성을 갖춘 JSON으로 만든다(「실행 결과 공통 기록」). `reconcile` 기대 목록에는 `min_runs: 0`으로 등록한다(`bot-loop/bot-record#34`)
 - `deploy-check`, `ops-board`, `work-bot`: 실행기의 동작(promote, 이슈 생성, PR 열기, IP 차단)을 쓴다
 - `ui-qa`, `work-bot`: 샌드박스 런처와 도구 프록시를 쓴다
 
@@ -442,6 +443,26 @@ public_key = "<base64url 무패딩 32바이트>"
 - 실행기는 DB 파일 하나에 프로세스 하나다. 로컬 디스크에 두고 네트워크 파일 시스템에 두지 않는다
 - 서로 다른 DB 파일을 쓰는 실행기를 둘 이상 띄우면 1회 실행 보장이 깨진다
 
+## 실행 결과 공통 기록
+
+`Executor::record`와 `Executor::refusal_record`가 `bot-record`의 `record.Run`을 만들고 `Record::line`이 JSON 한 줄로 내보낸다. `botrecord-emit`의 표준 입력에 그대로 넣을 수 있다. 계약은 `docs/design/v0.1-executor.md`의 #6 절.
+
+```json
+{"attrs":{"bot.action_type_version":"6aa4853a8d67f1db","bot.approval_expires_at":"2027-01-15T09:00:00Z","bot.approval_status":"approved","bot.approved_by":"alice","bot.category":"readback_ok","bot.data_scope":"internal","bot.execution_status":"success","bot.external_ref":"example-org/example-repo#12","bot.id":"bot-guard","bot.proposal_id":"prop-0001","bot.proposed_action":"{\"action\":\"create_issue\",\"reason\":\"p95 증가\",\"target\":\"example-org/example-repo\"}","bot.task_key":"prop-0001","bot.trigger":"human","bot.version":"0.0.0"},"end":"2027-01-15T08:00:05Z","start":"2027-01-15T08:00:00Z","steps":[{"attrs":{"bot.tool.name":"readback","bot.tool.readonly":true,"bot.tool.result_status":"ok"},"end":"2027-01-15T08:00:05Z","name":"readback","start":"2027-01-15T08:00:01Z"}]}
+```
+
+| 건 | `bot.execution_status` | 이유 | 승인 문서의 값 |
+|---|---|---|---|
+| 실행한 건 | 「승인 1회 실행」의 표 | `bot.category`에 저장소의 `reason`. 되읽기를 거쳤으면 `readback` 단계가 붙음 | 있음 |
+| 승인을 검증한 뒤 거부한 건 | `failure` | `bot.refusal`에 거부 코드 | 있음 |
+| 승인을 검증하지 못한 건 | `failure` | `bot.refusal`에 거부 코드 | 없음. `bot.task_key`는 `unverified` |
+
+- 저장소의 행에서 다시 만들 수 있어 내보내기에 실패해도 실행 결과는 그대로다. `started` 행은 기록이 없다
+- 핸들러와 사람이 적은 글(`detail`)은 넣지 않는다. `Record::line`은 부르는 쪽이 준 유출 검사에 걸리면 내용 대신 오류를 돌려준다
+- 저장한 봉투를 검증하지 못하면(키 폐기) 행에 있는 값만 넣는다
+- 스키마 밖 속성은 `bot.external_ref` 하나다
+- 스키마의 속성 이름은 `testdata/bot-record/commit.txt`의 커밋에서 `sh scripts/pins.sh`로 만든 `span-keys.json`에 있고 테스트가 이 파일과 견준다. 커밋을 올릴 때 다시 만든다
+
 ## 검증
 
 ```sh
@@ -496,5 +517,6 @@ CI의 `deny` job이 cargo-deny 0.22.3으로 `deny.toml`을 검사한다. 실행 
 - 실제 GitHub·게이트웨이 되읽기와 대상별 `settle_secs`는 확인하지 못했다. 핸들러 이슈에서 정한다
 - 허용 목록은 시험용 핸들러로 확인했다. 운영용 핸들러와 실행기 명령(`bot-guard exec`)은 아직 없다
 - 규칙 판정이 `ontology`의 Go 구현과 같은지는 확인하지 못했다. 공용 벡터가 아직 없다(`ontology#31`, `ontology#32`). 특수 대역 표와 금지 시간대의 모양은 이 저장소의 설계 문서에서 정한 값이다
+- 공통 기록은 시험용 핸들러로 만든 27줄을 `bot-record` 8c893a0의 `botrecord-emit`에 넣어 형식 검사를 통과하는 것을 확인했다. 받는 서버가 없는 상태였다. 실제 Collector와 Langfuse까지 보낸 결과, 일일 대사와 맞는지는 확인하지 못했다. 기록을 보내는 쪽은 아직 연결하지 않았다
 - `bot-approval`이 `bind_sha: none`인 액션의 `bound_sha`를 비우는지는 확인하지 못했다. 비우지 않으면 `bound_sha_unexpected`로 거부된다
 - 자기 승인은 확인하지 못한다. 승인 문서에 제안자가 없다. `bot-approval`이 맡는다

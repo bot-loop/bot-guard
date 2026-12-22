@@ -32,3 +32,11 @@ while IFS= read -r commit; do
 done < defs/ontology-commits.txt
 jq -se 'if length == 0 then error("정의가 없음") else unique_by([.id, .version]) end' "$work/lines" > "$work/actions.json"
 emit "$work/actions.json" defs/actions.json
+
+git clone -q --bare --single-branch --branch main https://github.com/bot-loop/bot-record "$work/bot-record"
+commit=$(cat testdata/bot-record/commit.txt)
+on_main bot-record "$commit"
+git -C "$work/bot-record" show "$commit:schema/bot-record.yaml" > "$work/schema.yaml"
+yq -o=json -I0 '.span' "$work/schema.yaml" > "$work/schema.json"
+jq -e '{required, keys: ([.[]] | add | sort)}' "$work/schema.json" > "$work/span-keys.json"
+emit "$work/span-keys.json" testdata/bot-record/span-keys.json
