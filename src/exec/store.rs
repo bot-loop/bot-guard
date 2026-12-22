@@ -420,6 +420,8 @@ mod tests {
             action_type_version: "0123456789abcdef".into(),
             params: BTreeMap::new(),
             attachments: Vec::new(),
+            card_template: 1,
+            card_sha256: "0".repeat(64),
         }
     }
 

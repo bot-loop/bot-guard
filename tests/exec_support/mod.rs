@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use bot_guard::approval::Approval;
+use bot_guard::approval::{Approval, card_canonical};
 use bot_guard::config::{ApprovalConfig, GuardConfig};
 use bot_guard::exec::handlers::{ExecuteError, Handler, Observation, Resolver};
 use bot_guard::exec::{Executor, Notifier, Row, create_store};
@@ -25,9 +25,17 @@ pub const SETTLE: i64 = 30;
 /// 승인 문서 형식이 바뀌면 여기만 고친다.
 fn payload(proposal_id: &str, nonce: char, approved_at: i64) -> String {
     let nonce = nonce.to_string().repeat(32);
-    format!(
-        r#"{{"proposal_id":"{proposal_id}","action":"create_issue","target":"bot-loop/bot-guard","reason":"test","bound_sha":"","approvers":["alice"],"approved_at":{approved_at},"expires_at":{EXPIRES_AT},"nonce":"{nonce}","traceparent":"","action_type_version":"0123456789abcdef","params":{{}},"attachments":[]}}"#
-    )
+    let zero = "0".repeat(64);
+    let unsealed = format!(
+        r#"{{"proposal_id":"{proposal_id}","action":"create_issue","target":"bot-loop/bot-guard","reason":"test","bound_sha":"","approvers":["alice"],"approved_at":{approved_at},"expires_at":{EXPIRES_AT},"nonce":"{nonce}","traceparent":"","action_type_version":"0123456789abcdef","params":{{}},"attachments":[],"card_template":1,"card_sha256":"{zero}"}}"#
+    );
+    let approval: Approval = serde_json::from_str(&unsealed).unwrap();
+    let defs = common::vector_defs();
+    let def = defs
+        .get(&approval.action, &approval.action_type_version)
+        .unwrap();
+    let hash = common::card_sha256(&card_canonical(&approval, def).unwrap());
+    unsealed.replace(&zero, &hash)
 }
 
 pub fn envelope(proposal_id: &str, nonce: char) -> Vec<u8> {
