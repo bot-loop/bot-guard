@@ -89,6 +89,27 @@ impl Proxy {
         }
     }
 
+    /// 도구의 이름, 설명, 인자 스키마. 상류와 토큰 파일의 자리는 넣지 않는다.
+    pub(super) fn tools(&self) -> Reply {
+        let tools: Vec<Value> = self
+            .config
+            .tools()
+            .map(|(name, tool)| {
+                serde_json::json!({
+                    "name": name,
+                    "description": tool.description,
+                    "input_schema": tool.input_schema(),
+                })
+            })
+            .collect();
+        Reply {
+            http: 200,
+            body: serde_json::json!({ "ok": true, "tools": tools })
+                .to_string()
+                .into_bytes(),
+        }
+    }
+
     pub(super) fn call(&self, request: &[u8]) -> Reply {
         let start = SystemTime::now();
         let started = Instant::now();
@@ -240,7 +261,7 @@ mod tests {
                 "version = 1\n[limits]\nbody_bytes = 1024\ncalls_per_minute = 1\n\
                  [upstreams.a]\nbase_url = \"http://127.0.0.1:{port}\"\n\
                  token_file = \"{}\"\naccept = \"a/b\"\n\
-                 [[tools]]\nname = \"t\"\nupstream = \"a\"\npath = \"/v1/queries/x\"\nargs = {{}}\n",
+                 [[tools]]\nname = \"t\"\ndescription = \"d\"\nupstream = \"a\"\npath = \"/v1/queries/x\"\nargs = {{}}\n",
                 token.display()
             );
             let proxy = Proxy::new(

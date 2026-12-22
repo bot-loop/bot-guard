@@ -11,6 +11,7 @@ accept = "application/vnd.github+json"
 
 [[tools]]
 name = "github_get_issue"
+description = "이슈 하나의 제목, 본문, 상태"
 upstream = "github"
 path = "/repos/{repo}/issues/{number}"
 

@@ -1,16 +1,19 @@
-//! `bot-guard run --policy <파일> -- <명령> [인자...]`와
-//! `bot-guard proxy --config <파일> --listen <주소>`. 계약은 `docs/design/tasks/bg-11.md`, `bg-16.md`.
+//! `bot-guard run --policy <파일> -- <명령> [인자...]`,
+//! `bot-guard proxy --config <파일> --listen <주소>`, `bot-guard mcp --connect <주소>`.
+//! 계약은 `docs/design/tasks/bg-11.md`, `bg-16.md`, `docs/design/v0.3-proxy.md`.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use bot_guard::mcp;
 use bot_guard::proxy::{self, Listen};
 use bot_guard::sandbox::{self, Refusal};
 
 const USAGE: &str = "bot-guard run --policy <파일> -- <명령> [인자...]";
 const PROXY_USAGE: &str =
     "bot-guard proxy --config <파일> --listen <유닉스 소켓 절대 경로 또는 127.0.0.1:포트>";
+const MCP_USAGE: &str = "bot-guard mcp --connect 127.0.0.1:<1~65535>";
 
 /// 런처의 거부를 나타내는 종료 코드.
 const REFUSED: u8 = 125;
@@ -21,6 +24,7 @@ fn main() -> ExitCode {
         Some((sub, rest)) if sub == "proxy" => {
             parse_proxy(rest).and_then(|(config, listen)| proxy::serve(&config, &listen))
         }
+        Some((sub, rest)) if sub == "mcp" => parse_mcp(rest).and_then(mcp::serve),
         _ => parse(&args).and_then(|(policy, command)| sandbox::run(&policy, &command)),
     };
     match outcome {
@@ -70,4 +74,16 @@ fn parse_proxy(args: &[OsString]) -> Result<(PathBuf, Listen), Refusal> {
     }
     let address = Listen::parse(address).ok_or_else(usage)?;
     Ok((PathBuf::from(file), address))
+}
+
+/// `mcp` 뒤의 인자. 도구 프록시의 TCP 포트를 돌려준다.
+fn parse_mcp(args: &[OsString]) -> Result<u16, Refusal> {
+    let port = match args {
+        [option, address] if option == "--connect" => match Listen::parse(address) {
+            Some(Listen::Tcp(port)) if port != 0 => Some(port),
+            _ => None,
+        },
+        _ => None,
+    };
+    port.ok_or_else(|| Refusal::new("usage", MCP_USAGE))
 }
