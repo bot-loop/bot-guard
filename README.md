@@ -130,5 +130,6 @@ cargo test --all-targets --locked
 - `ed25519-dalek` 3.0.0은 기본 기능만으로 `SigningKey::from_bytes`를 쓸 수 있다. `base64` 0.22의 `URL_SAFE_NO_PAD`는 패딩과 비정규 꼬리 비트를 거부한다(테스트로 확인)
 - `verify_strict`와 `verify`를 바꿔도 실패하는 테스트가 없다. 정상 공개 키로는 작은 위수 R 서명을 만들 수 없고, 약한 공개 키는 설정 단계에서 막기 때문이다. `verify_strict`는 이중 방어다
 - `bot-approval#7`(Go) 서명이 같은 벡터로 같은 봉투를 만드는지는 확인하지 못했다
-- Linux 결과는 CI에서 확인한다. 샌드박스는 둘 다 아직 돌려 보지 못했다
+- Linux 결과는 CI에서 확인한다
+- 샌드박스 후보 srt 0.0.84의 탈출 시나리오를 macOS와 ubuntu-latest 러너에서 돌렸다(`docs/sandbox-decision.md`). bot-guard 자체 샌드박스 코드는 아직 없다
 - 실행기(`bot-guard exec`), nonce 1회 실행, 허용 목록은 아직 없다
