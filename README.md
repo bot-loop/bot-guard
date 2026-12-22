@@ -81,6 +81,7 @@ bot-guard run --policy <파일> -- <명령> [인자...]
 - 백엔드는 srt 0.0.84 하나. 다른 버전은 거부한다(하한은 보안 하한, 상한은 시험한 마지막 버전)
 - 필요한 것: Node 22.12 이상(srt의 요구 조건), Linux는 `bubblewrap`, `socat`, `ripgrep`
 - Linux에서 3번 이상 파일 디스크립터가 상속되면 거부한다. 부르는 쪽이 닫고 띄운다(GitHub Actions 러너는 물려준다)
+- macOS에서 srt는 시스템 신뢰 서비스를 막는다. 루트가 `/etc/ssl/cert.pem`에 없는 서버는 샌드박스 안에서 인증서 검증에 실패한다(GitHub macOS 26.7 러너의 `example.com`에서 확인, 읽기 경로를 더해도 같음)
 - 표준 입력은 파이프나 `/dev/null`로 준다. 명령이 새 프로세스 그룹에서 돌아 터미널 입력을 받지 못한다
 - 계약 전체(값 규칙, 호스트 검사, 거부 코드)는 [설계 문서](docs/design/tasks/bg-11.md)
 
