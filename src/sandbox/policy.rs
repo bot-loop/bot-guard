@@ -487,6 +487,10 @@ fn parse_domain(entry: &str) -> Option<(String, u16)> {
         }
         None => (entry, 443),
     };
+    // 도구 프록시 하나를 여는 자리. 포트를 생략하면 443으로 풀지 않고 거부한다
+    if host == "127.0.0.1" {
+        return entry.contains(':').then(|| (host.to_owned(), port));
+    }
     let labels: Vec<&str> = host.split('.').collect();
     let label_ok = |label: &&str| {
         (1..=63).contains(&label.len())
@@ -727,6 +731,10 @@ mod tests {
             parse_domain("xn--3e0b707e.a-1.com:65535"),
             Some(("xn--3e0b707e.a-1.com".into(), 65535))
         );
+        assert_eq!(
+            parse_domain("127.0.0.1:20950"),
+            Some(("127.0.0.1".into(), 20950))
+        );
         let long_label = format!("{}.com", "a".repeat(64));
         let long_host = format!("{}com", "abcdefg.".repeat(32));
         for bad in [
@@ -735,6 +743,9 @@ mod tests {
             "localhost",
             "a.localhost",
             "127.0.0.1",
+            "127.0.0.2:80",
+            "127.0.0.1:0",
+            "127.1:80",
             "127.1",
             "0x7f.1",
             "2130706433",
