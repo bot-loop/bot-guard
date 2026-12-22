@@ -60,7 +60,7 @@ impl Sandbox {
     }
 
     fn launcher(&self, program: &str) -> Command {
-        let mut command = Command::new(program);
+        let mut command = without_inherited_fds(program);
         command
             .current_dir(self.path("ws"))
             .env("HOME", self.path("home"))
@@ -99,6 +99,18 @@ impl Sandbox {
         assert_eq!(self.calls(), calls, "{stderr}");
         assert!(!self.path("pkg/env").exists(), "명령이 실행됐습니다");
     }
+}
+
+/// GitHub Actions 러너처럼 테스트를 띄운 쪽이 디스크립터를 물려주면 런처가 모두 거부한다.
+/// Linux에서는 3번 이상을 닫고 띄운다. bash는 `exec`로 바뀌므로 프로세스 번호가 그대로다.
+fn without_inherited_fds(program: &str) -> Command {
+    if !cfg!(target_os = "linux") {
+        return Command::new(program);
+    }
+    let close = r#"for f in /proc/$$/fd/*; do n=${f##*/}; [ "$n" -gt 2 ] && eval "exec $n>&-"; done; exec "$@""#;
+    let mut command = Command::new("/bin/bash");
+    command.args(["-c", close, "bash", program]);
+    command
 }
 
 impl Drop for Sandbox {
