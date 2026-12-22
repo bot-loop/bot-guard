@@ -46,7 +46,9 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 | `src/exec/` | 승인 1회 실행 저장소, 재시작 처리, 핸들러 trait | 있음 |
 | `migrations/` | 실행 저장소 SQLite 스키마 | 있음 |
 | `src/exec/handlers/` | 허용 목록, 핸들러(이슈, PR, promote, IP 차단) | 계획 |
-| `src/sandbox/` | 정책 형식과 OS별 백엔드 | 계획 |
+| `src/sandbox/`, `src/main.rs` | `bot-guard run`, 정책 해석과 검사, srt 백엔드 | 있음 |
+| `testdata/sandbox/` | 정책 예시, 테스트용 가짜 srt | 있음 |
+| `scripts/sandbox-launcher.sh` | 실제 srt로 런처의 격리 확인 | 있음 |
 | `src/proxy/` | 읽기 전용 도구 프록시와 MCP 노출 | 계획 |
 | `guard.toml.example` | 동작 허용 목록 예시 | 계획 |
 | `docs/decisions/` | 샌드박스 방식 결정 등 | 계획 |
@@ -69,6 +71,46 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 - `bot-record`: 실행 결과를 `schema/bot-record.yaml` 필수 속성을 갖춘 JSON으로 남기고 `reconcile` 기대 목록에 등록한다
 - `deploy-check`, `ops-board`, `work-bot`: 실행기의 동작(promote, 이슈 생성, PR 열기, IP 차단)을 쓴다
 - `ui-qa`, `work-bot`: 샌드박스 런처와 도구 프록시를 쓴다
+
+## 샌드박스 런처
+
+```sh
+bot-guard run --policy <파일> -- <명령> [인자...]
+```
+
+- 백엔드는 srt 0.0.84 하나. 다른 버전은 거부한다(하한은 보안 하한, 상한은 시험한 마지막 버전)
+- 필요한 것: Node 22.12 이상(srt의 요구 조건), Linux는 `bubblewrap`, `socat`, `ripgrep`
+- 표준 입력은 파이프나 `/dev/null`로 준다. 명령이 새 프로세스 그룹에서 돌아 터미널 입력을 받지 못한다
+- 계약 전체(값 규칙, 호스트 검사, 거부 코드)는 [설계 문서](docs/design/tasks/bg-11.md)
+
+정책 파일(`testdata/sandbox/policy.toml`). 모든 필드가 필수이고 모르는 필드는 거부한다.
+
+```toml
+version = 1
+
+[filesystem]
+read = ["/opt/node"]
+write = ["/srv/agent/work"]
+
+[network]
+domains = ["api.example.com"]
+
+[env]
+path = ["/opt/node/bin", "/usr/bin", "/bin"]
+pass = ["LANG", "MODEL_API_KEY"]
+
+[backend]
+kind = "srt"
+package_dir = "/opt/srt/node_modules/@anthropic-ai/sandbox-runtime"
+node = "/opt/node/bin/node"
+```
+
+| 종료 코드 | 뜻 |
+|---|---|
+| 0~255 | 명령의 종료 코드 |
+| 125 | 런처의 거부. 표준 오류 마지막 줄이 `bot-guard: refused: <코드>: <설명>` |
+| 126, 127 | 명령을 실행할 수 없음, 찾을 수 없음 |
+| 128+n | 신호 n으로 종료. 런처가 SIGHUP·SIGINT·SIGTERM을 받은 실행은 129·130·143 |
 
 ## 승인 문서 형식 v2
 
@@ -189,7 +231,14 @@ cargo test --all-targets --locked
 - `sha2`, `const-oid`의 `cargo deny check`는 돌리지 않았다(저장소에 검사가 없음, #10)
 - `bot-approval#12`(Go) 구현이 같은 벡터로 같은 봉투를 만드는지는 확인하지 못했다
 - Linux 결과는 CI에서 확인한다
-- 샌드박스 후보 srt 0.0.84의 탈출 시나리오를 macOS와 ubuntu-latest 러너에서 돌렸다(`docs/sandbox-decision.md`). bot-guard 자체 샌드박스 코드는 아직 없다
+- 샌드박스 후보 srt 0.0.84의 탈출 시나리오를 macOS와 ubuntu-latest 러너에서 돌렸다(`docs/sandbox-decision.md`)
+- `scripts/sandbox-launcher.sh`를 macOS arm64와 Ubuntu 24.04 arm64 가상 머신에서 돌렸다. x86_64 Linux는 CI에서 확인한다. 실제 운영 호스트와 다른 배포판은 확인하지 못했다
+- Ubuntu의 AppArmor 사용자 네임스페이스 제한이 켜져 있으면 `backend_probe`로 거부한다. 운영 호스트의 조건은 #12에서 정한다
+- `cargo test`는 가짜 srt를 쓴다. 통과해도 격리를 확인한 것이 아니다
+- 런처가 SIGKILL로 죽으면 명령이 남는다. 감독 프로세스가 cgroup이나 컨테이너 단위로 끝내야 한다
+- macOS에서 명령이 새 세션을 만들어 프로세스 그룹을 벗어나는 경우의 정리는 확인하지 못했다
+- macOS 키체인 항목을 읽을 수 있는지 확인하지 못했다(#13). 확인 전까지 macOS 키체인에 변경 토큰을 두지 않는다
+- 실제 에이전트(모델 호출 포함) 실행은 확인하지 못했다(#15)
 - 승인 1회 실행과 재시작 처리는 macOS에서 시험용 핸들러로 확인했다. 프로세스를 `abort`로 죽인 뒤 다시 여는 시험이며, 전원 차단 뒤 커밋이 남는지는 확인하지 못했다(SQLite의 `synchronous=EXTRA`, `fullfsync` 문서에 기댐)
 - 실제 GitHub·게이트웨이 되읽기와 대상별 `settle_secs`는 확인하지 못했다. 핸들러 이슈에서 정한다
 - 실행기 명령(`bot-guard exec`)과 허용 목록은 아직 없다
