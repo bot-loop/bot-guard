@@ -28,28 +28,18 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap socat ripgrep
-      - name: Ubuntu 비특권 userns 제한 해제
+      - name: Ubuntu AppArmor의 userns 제한 해제(일회용 러너)
         if: runner.os == 'Linux'
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_unconfined=0
+          for p in bwrap bwrap-userns-restrict; do
+            if [ -f "/etc/apparmor.d/$p" ]; then sudo apparmor_parser -R "/etc/apparmor.d/$p"; fi
+          done
       - name: srt 버전 고정 설치와 integrity 확인
         run: |
           npm install --prefix "$HOME/.cache/botloop/srt" "@anthropic-ai/sandbox-runtime@$SRT_VERSION"
           got=$(npm view "@anthropic-ai/sandbox-runtime@$SRT_VERSION" dist.integrity)
           test "$got" = "$SRT_INTEGRITY"
-      - name: srt 기본 동작 진단
-        run: |
-          S="$HOME/.cache/botloop/srt/node_modules/.bin/srt"
-          printf '%s' '{"network":{"allowedDomains":[],"deniedDomains":[]},"filesystem":{"denyRead":[],"allowWrite":[],"denyWrite":[]}}' > "$RUNNER_TEMP/s.json"
-          sysctl -a 2>/dev/null | grep -i 'apparmor\|userns' || true
-          sudo aa-status 2>&1 | head -30 || true
-          echo "--- 시도 1: unconfined 제한 해제"
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_unconfined=0 || true
-          "$S" -s "$RUNNER_TEMP/s.json" -c 'echo hi' 2>&1 | tail -2 || true
-          echo "--- 시도 2: bwrap 단독"
-          bwrap --unshare-user --ro-bind / / --proc /proc true 2>&1 | tail -2 && echo bwrap-ok
-          echo "--- 시도 3: bwrap 안에서 unshare -U"
-          bwrap --unshare-user --ro-bind / / --proc /proc unshare -U true 2>&1 | tail -2 && echo nested-ok
-          echo "--- 시도 4: AppArmor bwrap 프로필 제거 후"
-          ls /etc/apparmor.d | grep -i bwrap || true
       - name: 탈출 시나리오
         run: SRT_BIN="$HOME/.cache/botloop/srt/node_modules/.bin/srt" scripts/sandbox-escape.sh
