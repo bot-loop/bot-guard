@@ -1,11 +1,13 @@
 //! `bot-guard run --policy <파일> -- <명령> [인자...]`,
-//! `bot-guard proxy --config <파일> --listen <주소>`, `bot-guard mcp --connect <주소>`.
-//! 계약은 `docs/design/tasks/bg-11.md`, `bg-16.md`, `docs/design/v0.3-proxy.md`.
+//! `bot-guard proxy --config <파일> --listen <주소>`, `bot-guard mcp --connect <주소>`,
+//! `bot-guard exec init|run|reconcile`.
+//! 계약은 `docs/design/tasks/bg-11.md`, `bg-16.md`, `docs/design/v0.3-proxy.md`, `v0.1-executor.md`.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use bot_guard::exec;
 use bot_guard::mcp;
 use bot_guard::proxy::{self, Listen};
 use bot_guard::sandbox::{self, Refusal};
@@ -15,7 +17,7 @@ const PROXY_USAGE: &str =
     "bot-guard proxy --config <파일> --listen <유닉스 소켓 절대 경로 또는 127.0.0.1:포트>";
 const MCP_USAGE: &str = "bot-guard mcp --connect 127.0.0.1:<1~65535>";
 
-/// 런처의 거부를 나타내는 종료 코드.
+/// 런처와 실행기의 거부를 나타내는 종료 코드.
 const REFUSED: u8 = 125;
 
 fn main() -> ExitCode {
@@ -25,6 +27,7 @@ fn main() -> ExitCode {
             parse_proxy(rest).and_then(|(config, listen)| proxy::serve(&config, &listen))
         }
         Some((sub, rest)) if sub == "mcp" => parse_mcp(rest).and_then(mcp::serve),
+        Some((sub, rest)) if sub == "exec" => exec::cli::main(rest),
         _ => parse(&args).and_then(|(policy, command)| sandbox::run(&policy, &command)),
     };
     match outcome {

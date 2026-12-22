@@ -394,35 +394,3 @@ fn commit_failure_after_call_is_reported_and_recovered() {
     );
     assert_eq!(calls(&fake.dir), 1);
 }
-
-/// 첨부 바이트를 확인하는 길이 없는 동안은 핸들러를 부르지 않고 승인도 소모하지 않는다.
-#[test]
-fn attachments_are_refused_until_verified() {
-    let (_dir, fake) = setup();
-    let executor = fake.open();
-    let with = |attachments| {
-        let payload = serde_json::json!({
-            "proposal_id": "p-1", "action": "create_issue", "target": "bot-loop/bot-guard",
-            "reason": "test", "bound_sha": "", "approvers": ["alice"],
-            "approved_at": APPROVED_AT, "expires_at": EXPIRES_AT, "nonce": nonce('a'),
-            "traceparent": "", "action_type_version": "0123456789abcdef", "params": {},
-            "attachments": attachments, "card_template": 1,
-        });
-        sealed(&common::vector_defs(), payload)
-    };
-    let body = serde_json::json!([{ "name": "body.md", "sha256": "0".repeat(64), "size": 1 }]);
-    let checks = Arc::new(Mutex::new(0));
-    let seen = checks.clone();
-    fake.set(|s| s.in_check = Some(Box::new(move || *seen.lock().unwrap() += 1)));
-    assert_eq!(
-        refusal(&executor, &with(body)),
-        Refusal::NotAllowed("attachments_unavailable".into())
-    );
-    assert_eq!(*checks.lock().unwrap(), 0);
-    assert_eq!(calls(&fake.dir), 0);
-    assert_eq!(executor.find(&nonce('a')).unwrap(), None);
-
-    let verdict = executor.run(&with(serde_json::json!([]))).unwrap();
-    assert_eq!(verdict.state, State::Succeeded);
-    assert_eq!(*checks.lock().unwrap(), 1);
-}

@@ -3,6 +3,7 @@
 
 mod allow;
 mod attachments;
+pub mod cli;
 pub mod handlers;
 mod http;
 mod record;
@@ -15,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::approval::{self, Approval, ApprovalError};
 use crate::config::ApprovalConfig;
 pub use allow::Allowlist;
-pub use attachments::Attachments;
+pub use attachments::{AttachmentError, AttachmentSource, Attachments};
 use handlers::{ExecuteError, Resolver};
 pub use record::{Record, RecordError};
 use store::Store;
@@ -40,6 +41,7 @@ pub enum Refusal {
     AlreadyUsed(State),
     Unresolved { nonce: String },
     NotAllowed(String),
+    Attachment(AttachmentError),
 }
 
 impl Refusal {
@@ -51,6 +53,7 @@ impl Refusal {
             Self::AlreadyUsed(_) => "already_used",
             Self::Unresolved { .. } => "unresolved_target",
             Self::NotAllowed(_) => "not_allowed",
+            Self::Attachment(e) => e.code(),
         }
     }
 }
@@ -67,6 +70,7 @@ impl std::fmt::Display for Refusal {
                 write!(f, "같은 대상에 끝나지 않은 실행이 있습니다(nonce {nonce})")
             }
             Self::NotAllowed(code) => write!(f, "허용되지 않은 동작입니다({code})"),
+            Self::Attachment(e) => e.fmt(f),
         }
     }
 }
@@ -121,6 +125,19 @@ fn after_call(error: StoreError) -> RunError {
     }
 }
 
+/// 첨부가 없는 실행의 입력.
+struct NoAttachments;
+
+impl AttachmentSource for NoAttachments {
+    fn names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn open(&self, _: &str) -> std::io::Result<Box<dyn std::io::Read + '_>> {
+        Err(std::io::ErrorKind::NotFound.into())
+    }
+}
+
 pub struct Executor {
     store: Mutex<Store>,
     cfg: ApprovalConfig,
@@ -154,8 +171,18 @@ impl Executor {
         self.store.lock().map_err(|_| StoreError::Poisoned)
     }
 
-    /// 봉투를 검증하고 승인된 동작을 많아야 한 번 실행한다. 한 건씩 처리한다.
+    /// 첨부가 없는 실행. `run_with`에 빈 목록을 넘긴 것과 같다.
     pub fn run(&self, envelope: &[u8]) -> Result<Verdict, RunError> {
+        self.run_with(envelope, &NoAttachments)
+    }
+
+    /// 봉투를 검증하고 승인된 동작을 많아야 한 번 실행한다. 한 건씩 처리한다.
+    /// 첨부는 선점하기 전에 확인하므로 틀린 첨부로 부른 승인은 다시 쓸 수 있다.
+    pub fn run_with(
+        &self,
+        envelope: &[u8],
+        source: &dyn AttachmentSource,
+    ) -> Result<Verdict, RunError> {
         let store = self.lock().map_err(before_call)?;
         // 기다리는 동안 만료될 수 있으므로 잠금을 잡은 뒤의 시각으로 검증한다.
         let now = (self.clock)();
@@ -180,11 +207,8 @@ impl Executor {
             .resolver
             .for_execute(&approval)
             .map_err(Refusal::NotAllowed)?;
-        // 첨부의 해시를 확인하는 길이 아직 없다(#25).
-        if !approval.attachments.is_empty() {
-            return Err(Refusal::NotAllowed("attachments_unavailable".into()).into());
-        }
-        let attachments = Attachments::none();
+        let attachments =
+            Attachments::read(&approval.attachments, source).map_err(Refusal::Attachment)?;
 
         if !store.claim(&approval, envelope, now).map_err(before_call)? {
             let row = used(&store, &approval)?.ok_or_else(|| {
@@ -249,10 +273,10 @@ impl Executor {
             }
             match self.notifier.unresolved(&row) {
                 Ok(()) => store.mark_notified(&row.nonce, (self.clock)())?,
-                Err(why) => eprintln!(
-                    "bot-guard: 미확인 알림을 보내지 못했습니다(nonce {}): {why}",
+                Err(why) => cli::log(&format!(
+                    "미확인 알림을 보내지 못했습니다(nonce {}): {why}",
                     row.nonce
-                ),
+                )),
             }
         }
         store.unknown_rows()

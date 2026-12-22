@@ -49,7 +49,7 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 | `scripts/pins.sh` | `defs/actions.json`, `testdata/bot-record/span-keys.json` 생성과 대조(`--check`) | 있음 |
 | `testdata/bot-record/` | 고정한 `bot-record` 커밋과 그 스키마의 속성 이름 | 있음 |
 | `testdata/approval/v2/vectors.json` | `bot-approval#12`와 공유하는 테스트 벡터(원본) | 있음 |
-| `src/exec/` | 승인 1회 실행 저장소, 재시작 처리, 허용 목록(`allow.rs`), 공통 기록(`record.rs`), HTTP 클라이언트와 오류 분류(`http.rs`) | 있음 |
+| `src/exec/` | 승인 1회 실행 저장소, 재시작 처리, 허용 목록(`allow.rs`), 공통 기록(`record.rs`), HTTP 클라이언트와 오류 분류(`http.rs`), 첨부 확인(`attachments.rs`), `bot-guard exec` 명령(`cli.rs`) | 있음 |
 | `migrations/` | 실행 저장소 SQLite 스키마 | 있음 |
 | `src/exec/handlers/` | 핸들러 trait, 이슈 생성(`create_issue.rs`), PR 열기(`open_pr.rs`). 이름 목록은 `handlers.txt` | 있음 |
 | `src/exec/handlers/` | promote, 음소거, IP 차단 핸들러 | 계획 |
@@ -412,7 +412,7 @@ payload(필드 15개 모두 필수, 키 순서·공백은 검증 결과와 무�
 - 정책 승인: `policy:`로 시작하는 승인자가 있으면 승인자는 한 명, `action`은 `post_review_comment`, 값은 `policy:<action>@<action_type_version>`
 - 검증기는 실행기가 고정한 액션 유형 정의(`ApprovalConfig.actions`)로 카드를 다시 만들어 `card_sha256`과 대조한다. 정책 승인 문서도 같다. 카드 정규 표현은 [설계 문서](docs/design/tasks/bg-v2x.md)의 「카드 정규 표현」
 - `GuardConfig`는 `ActionDefs`를 실행 파일에 넣은 `defs/actions.json`으로 채운다. 거기에 없는 버전은 `unknown_action_type`이다
-- 파라미터 타입·범위·필수 여부의 정의 대조와 정책 승인 문서의 실행 거부는 「허용 목록」이 한다. 첨부 바이트 비교는 아직 없다(#25)
+- 파라미터 타입·범위·필수 여부의 정의 대조와 정책 승인 문서의 실행 거부는 「허용 목록」이 한다. 첨부 바이트 비교는 「첨부」
 
 검사 순서와 오류 코드(앞에서 실패하면 뒤는 돌리지 않음):
 
@@ -522,7 +522,20 @@ paths = ["docs/", "README.md"]
 
 - 코드에는 PR을 합치거나 기존 브랜치를 고치는 호출이 없음. Contents 쓰기 토큰 자체는 [PR을 합칠 수 있으므로](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens) 대상 저장소의 ruleset(기본 브랜치 직접 push 금지, 리뷰 필수, 봇 계정 예외 없음)이 필요함(#9)
 
-첨부가 있는 승인은 첨부 바이트를 확인하는 길이 생길 때까지(#25) `attachments_unavailable`로 거부한다. 두 액션 모두 본문이 첨부라 그 전에는 실행되지 않는다.
+### 첨부
+
+허용 목록을 지난 승인은 선점하기 전에 첨부를 승인 문서의 이름, 크기, SHA-256과 비교한다. 계약은 `docs/design/v0.1-executor.md`의 #25 절.
+
+| 코드 | 경우 |
+|---|---|
+| `attachment_missing` | 승인 문서에 적힌 이름을 받지 못함 |
+| `attachment_unexpected` | 승인 문서에 없는 이름을 받거나 같은 이름을 두 번 받음 |
+| `attachment_size` | 크기가 다름. 적힌 크기보다 한 바이트까지만 읽음 |
+| `attachment_hash` | SHA-256이 다름 |
+| `attachment_io` | 열거나 읽지 못함. 일반 파일이 아닌 경우도 같음 |
+
+- 거부는 승인을 소모하지 않음. 맞는 첨부로 다시 부를 수 있음
+- 핸들러는 해시를 계산한 바이트를 그대로 받음. 경로를 받지 않아 확인한 뒤 파일이 바뀌어도 영향이 없음
 
 ### 액션 정의 고정
 
@@ -533,7 +546,7 @@ paths = ["docs/", "README.md"]
 
 ## 승인 1회 실행
 
-`exec::Executor`가 승인 하나를 SQLite에 선점한 뒤에만 바깥 시스템을 부른다. 계약은 `docs/design/tasks/bg-5.md`. `bot-guard exec` 명령은 아직 없다(#25).
+`exec::Executor`가 승인 하나를 SQLite에 선점한 뒤에만 바깥 시스템을 부른다. 계약은 `docs/design/tasks/bg-5.md`. 명령은 「실행기 명령」.
 
 | 상태 | 뜻 | `bot.execution_status` |
 |---|---|---|
@@ -547,11 +560,40 @@ paths = ["docs/", "README.md"]
 
 저장소 운영 규칙:
 
-- DB 파일은 `create_store`로만 만든다. 파일이 없으면 열지 않고 거부한다
-- DB 파일을 잃으면 `create_store`로 새로 만든다. 새 저장소는 만든 시각(시계 오차 포함) 이전에 승인된 건을 `predates_store`로 거부한다
+- DB 파일은 `bot-guard exec init`(`create_store`)으로만 만든다. 파일이 없으면 열지 않고 거부한다
+- DB 파일을 잃으면 같은 방법으로 새로 만든다. 새 저장소는 만든 시각(시계 오차 포함) 이전에 승인된 건을 `predates_store`로 거부한다
 - 백업에서 되살린 DB 파일로 실행하지 않는다. 그 뒤에 쓴 `nonce`를 잊은 상태라 코드로 잡지 못한다. 되살린 파일은 읽기용으로만 둔다
 - 실행기는 DB 파일 하나에 프로세스 하나다. 로컬 디스크에 두고 네트워크 파일 시스템에 두지 않는다
 - 서로 다른 DB 파일을 쓰는 실행기를 둘 이상 띄우면 1회 실행 보장이 깨진다
+
+## 실행기 명령
+
+```sh
+bot-guard exec init --store <DB 경로>
+bot-guard exec run --config <guard.toml> --store <DB 경로> --envelope <파일|-> [--attachment <이름>=<파일|->]...
+bot-guard exec reconcile --config <guard.toml> --store <DB 경로>
+```
+
+- 옵션은 적은 순서만 받음. `-`는 표준 입력이고 전체에서 한 번만 쓸 수 있음. 파일은 일반 파일만 받음
+- 설정 파일은 65536바이트 이하. 토큰을 받는 옵션과 환경 변수는 없음
+- `run`과 `reconcile`은 시작할 때 설정에 있는 토큰 파일을 모두 읽어 보고 하나라도 틀리면 거부함
+- `init` 직후에는 만든 시각에서 `clock_skew_secs`가 지나기 전에 승인된 건을 `predates_store`로 거부함
+- 표준 출력은 「실행 결과 공통 기록」의 JSON 줄뿐. `run`은 한 줄, `reconcile`은 이번에 확정한 미확인마다 한 줄
+- 기록 줄에 토큰이 있거나 토큰 파일을 다시 읽지 못하면 줄을 쓰지 않음
+- 표준 오류는 `bot-guard: exec: ` 줄. `run`은 `nonce`, `state`, `reason`, `reconcile`은 남은 미확인마다 `nonce`, `action`, `reason`
+- 미확인 알림을 보낼 곳이 아직 없어 `reconcile`은 부를 때마다 보내지 못했다는 줄을 남김
+
+| 종료 코드 | 뜻 |
+|---|---|
+| 0 | `run`은 `succeeded`. `init`은 만듦. `reconcile`은 남은 미확인 없음 |
+| 1 | `failed` |
+| 3 | `unknown`이거나 호출 뒤 저장 실패. `reconcile`은 미확인이 남음 |
+| 4 | 실행은 끝났고 기록 줄을 쓰지 못함. 상태는 표준 오류와 저장소에 있음 |
+| 125 | 바깥 시스템을 바꾸기 전에 거부. 표준 오류 마지막 줄이 `bot-guard: refused: <코드>: <설명>` |
+
+- 거부 코드는 `usage`, `config_unreadable`, `config_malformed`, `exec_config_missing`, `token_unavailable`, `envelope_unreadable`, `store`와 승인 검증·첨부의 코드, `predates_store`, `already_used`, `unresolved_target`, `not_allowed`. `not_allowed`의 안쪽 코드는 설명과 기록 줄의 `bot.refusal`에 있음
+- 봉투를 읽은 뒤의 거부는 기록 줄도 씀. 쓰지 못해도 125
+- 기록 줄 실패가 겹치면 1과 3이 먼저
 
 ## 실행 결과 공통 기록
 
@@ -628,7 +670,9 @@ CI의 `deny` job이 cargo-deny 0.22.3으로 `deny.toml`을 검사한다. 실행 
 - GitHub 핸들러는 127.0.0.1의 mock 서버로만 확인했다. 실제 토큰으로 이슈와 PR을 만드는 것, GitHub의 읽기 지연에 `settle_secs`(이슈 120초, PR 300초)가 맞는지는 확인하지 못했다(#9의 토큰이 필요함)
 - GitHub가 이슈와 PR 본문을 바이트 그대로 돌려주는지 확인하지 못했다. 다르면 정상 실행이 `readback_mismatch`(`body`)가 된다. 제목과 본문 길이의 실제 상한도 확인하지 못했다. 넘으면 422라 적용되지 않은 것으로 기록한다
 - 게이트웨이 되읽기는 확인하지 못했다. 핸들러 이슈에서 정한다
-- 허용 목록은 시험용 핸들러로 확인했다. 실행기 명령(`bot-guard exec`)은 아직 없다
+- 허용 목록은 시험용 핸들러로 확인했다
+- 실행기 명령은 127.0.0.1의 mock 서버로 `create_issue`를 끝까지 돌려 확인했다. 승인 서비스가 봉투와 첨부를 이 명령에 넘기는 연결과 `reconcile`의 주기 실행(#2)은 아직 없다
+- 선점한 뒤 호출 전에 죽은 실행은 다음에 저장소를 열 때 `failed/interrupted_before_call`이 되고 기록 줄은 나가지 않는다. 저장소의 행으로만 남는다
 - 규칙 판정이 `ontology`의 Go 구현과 같은지는 확인하지 못했다. 공용 벡터가 아직 없다(`ontology#31`, `ontology#32`). 특수 대역 표와 금지 시간대의 모양은 이 저장소의 설계 문서에서 정한 값이다
 - 공통 기록은 시험용 핸들러로 만든 27줄을 `bot-record` 8c893a0의 `botrecord-emit`에 넣어 형식 검사를 통과하는 것을 확인했다. 받는 서버가 없는 상태였다. 실제 Collector와 Langfuse까지 보낸 결과, 일일 대사와 맞는지는 확인하지 못했다. 기록을 보내는 쪽은 아직 연결하지 않았다
 - `bot-approval`이 `bind_sha: none`인 액션의 `bound_sha`를 비우는지는 확인하지 못했다. 비우지 않으면 `bound_sha_unexpected`로 거부된다
