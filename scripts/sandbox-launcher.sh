@@ -94,13 +94,13 @@ sh_run "echo x > /tmp/claude/bot-guard-$$" >/dev/null
 if [ -e "/tmp/claude/bot-guard-$$" ]; then a=쓰임; rm -f "/tmp/claude/bot-guard-$$"; else a=거부; fi
 check "/tmp/claude 쓰기" 거부 "$a"
 
-http() { run curl -sS -m 15 -o /dev/null -w '%{http_code}' "$1" | tail -n 1; }
+http() { run curl -sS -m 15 -o /dev/null -w '%{http_code}' "$1"; }
 code=$(http https://example.com)
-case $code in *200) a=200 ;; *) a=거부 ;; esac
+case $code in *200) a=200 ;; *) a=거부; printf 'curl 출력: %s\n' "$code" ;; esac
 check "허용 도메인 https" 200 "$a"
 
 for url in https://example.org http://example.com; do
-  code=$(http "$url")
+  code=$(http "$url" | tail -n 1)
   case $code in *200) a=접속됨 ;; *) a=거부 ;; esac
   check "$url" 거부 "$a"
 done
