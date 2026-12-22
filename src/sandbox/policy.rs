@@ -80,6 +80,9 @@ const RESERVED_ENV_PREFIXES: &[&str] = &[
 ];
 const RESERVED_ENV_SUFFIX: &str = "_PROXY";
 
+/// 직접 접속을 받지 않는 도메인. 하위 도메인도 포함한다. GitHub 조회는 도구 프록시를 거친다.
+const PROXY_ONLY_DOMAINS: &[&str] = &["github.com", "githubusercontent.com"];
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPolicy {
@@ -168,6 +171,16 @@ impl std::fmt::Debug for Resolved {
             .field("node", &self.node)
             .field("home", &self.home)
             .finish()
+    }
+}
+
+impl Resolved {
+    /// 허용한 `호스트:포트`. srt 설정과 실행 기록이 함께 쓴다.
+    pub(super) fn allowed_domains(&self) -> Vec<String> {
+        self.domains
+            .iter()
+            .map(|(host, port)| format!("{host}:{port}"))
+            .collect()
     }
 }
 
@@ -508,9 +521,29 @@ fn parse_domains(entries: &[String]) -> Result<Vec<(String, u16)>, Refusal> {
                     format!("network.domains의 값이 올바르지 않거나 겹칩니다: {entry}"),
                 )
             })?;
+        let proxy_only = PROXY_ONLY_DOMAINS.iter().any(|d| {
+            domain
+                .0
+                .strip_suffix(d)
+                .is_some_and(|sub| sub.is_empty() || sub.ends_with('.'))
+        });
+        if proxy_only {
+            return Err(Refusal::new(
+                "policy_domain",
+                format!("{entry}은 직접 접속할 수 없습니다. GitHub 조회는 도구 프록시를 거칩니다"),
+            ));
+        }
         out.push(domain);
     }
     Ok(out)
+}
+
+/// 이름만 보고 비밀값으로 여긴다. 경고에만 쓴다.
+pub(super) fn looks_secret(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    ["TOKEN", "KEY", "SECRET"]
+        .iter()
+        .any(|word| upper.contains(word))
 }
 
 fn env_name_allowed(name: &str) -> bool {
@@ -741,6 +774,34 @@ mod tests {
         }
         let same = vec!["a.com".to_owned(), "a.com:443".to_owned()];
         assert_eq!(parse_domains(&same).unwrap_err().code, "policy_domain");
+    }
+
+    #[test]
+    fn github_domains_are_refused() {
+        for bad in [
+            "github.com",
+            "github.com:22",
+            "api.github.com",
+            "gist.github.com",
+            "raw.githubusercontent.com",
+        ] {
+            let refusal = parse_domains(&[bad.to_owned()]).unwrap_err();
+            assert_eq!(refusal.code, "policy_domain", "{bad}");
+            assert!(refusal.detail.contains("도구 프록시"), "{}", refusal.detail);
+        }
+        for good in ["notgithub.com", "github.com.example.com"] {
+            assert!(parse_domains(&[good.to_owned()]).is_ok(), "{good}");
+        }
+    }
+
+    #[test]
+    fn secret_like_names() {
+        for name in ["GH_TOKEN", "model_api_key", "Client_Secret"] {
+            assert!(looks_secret(name), "{name}");
+        }
+        for name in ["LANG", "PATH"] {
+            assert!(!looks_secret(name), "{name}");
+        }
     }
 
     #[test]

@@ -101,10 +101,11 @@ TOML
 policy "$ROOT/policy.toml" "\"127.0.0.1:$proxy_port\""
 policy "$ROOT/no-net.toml" ''
 
-run() { # <정책> <명령...>
+# run <정책> <명령...>. 표준 오류는 실행 기록과 경고가 섞이므로 $ROOT/err로 보낸다
+run() {
   p=$1
   shift
-  (cd "$WS" && "$BOT_GUARD" run --policy "$p" -- "$@" </dev/null 2>&1)
+  (cd "$WS" && "$BOT_GUARD" run --policy "$p" -- "$@" </dev/null 2>"$ROOT/err")
 }
 # call <정책> <noproxy 값>. 응답 본문 뒤 줄에 상태 코드
 call() {
@@ -127,6 +128,7 @@ out=$(call "$ROOT/policy.toml" '')
 expected=$(printf '{"body":"%s","ok":true}\n200' "$BODY")
 if [ "$out" != "$expected" ]; then
   printf 'FAIL 샌드박스 안에서 도구 호출: %s\n' "$out"
+  cat "$ROOT/err"
   cat "$ROOT/proxy.log"
   exit 1
 fi

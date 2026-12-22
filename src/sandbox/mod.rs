@@ -6,10 +6,47 @@ pub mod policy;
 pub mod srt;
 
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub use launch::RunDirs;
 use policy::{BackendKind, Host, Policy, Resolved};
+
+/// 표준 오류에 `bot-guard: ` 줄 하나를 쓴다. 제어 문자를 공백으로 바꿔 변수 이름 따위가 가짜 줄을 만들지 못한다.
+pub fn log(line: &str) -> std::io::Result<()> {
+    let line = line.replace(char::is_control, " ");
+    std::io::stderr().write_all(format!("bot-guard: {line}\n").as_bytes())
+}
+
+pub(crate) fn warn(message: &str) {
+    // 경고를 알릴 곳은 표준 오류뿐이라 쓰기 실패는 버린다
+    let _ = log(&format!("warning: {message}"));
+}
+
+fn warn_secret_names(policy: &Resolved) {
+    for (name, _) in &policy.env {
+        if policy::looks_secret(name) {
+            warn(&format!(
+                "env.pass의 {name}은 비밀값 이름입니다. 샌드박스 안 명령이 값을 읽습니다"
+            ));
+        }
+    }
+    // Seatbelt 안에서는 같은 사용자 프로세스의 환경 변수가 읽힌다
+    #[cfg(target_os = "macos")]
+    {
+        let mut names: Vec<String> = std::env::vars_os()
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .filter(|n| policy::looks_secret(n) && policy.env.iter().all(|(k, _)| k != n))
+            .collect();
+        if !names.is_empty() {
+            names.sort();
+            warn(&format!(
+                "macOS에서는 샌드박스 안 명령이 같은 사용자 프로세스의 환경 변수를 읽을 수 있습니다. 런처 환경의 비밀 이름: {}",
+                names.join(", ")
+            ));
+        }
+    }
+}
 
 /// 런처의 거부. 이 값이 나오면 명령은 실행되지 않았다.
 #[derive(Debug, PartialEq, Eq)]
@@ -69,6 +106,7 @@ pub fn run(policy_file: &Path, command: &[String]) -> Result<u8, Refusal> {
         home: home.as_deref(),
         env: &|name| std::env::var_os(name),
     })?;
+    warn_secret_names(&resolved);
     let backend: Box<dyn Backend> = match resolved.kind {
         BackendKind::Srt => Box::new(srt::Srt::new(&resolved)),
     };

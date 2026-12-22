@@ -235,7 +235,7 @@ fn only_listed_env_reaches_backend() {
 
 #[test]
 fn unenforced_sandbox_is_refused() {
-    for mode in ["unsandboxed", "writable", "readable"] {
+    for mode in ["unsandboxed", "writable", "readable", "networked"] {
         let s = Sandbox::new(mode);
         std::fs::write(s.path("pkg").join(mode), "").unwrap();
         s.assert_refused(&s.run(&["true"]), "backend_probe", 1);
@@ -408,4 +408,125 @@ fn usage_errors() {
         .output()
         .unwrap();
     s.assert_refused(&output, "usage", 0);
+}
+
+#[test]
+fn network_probe_needs_a_control() {
+    let s = Sandbox::new("no-control");
+    // `/dev/tcp`를 못 쓰는 bash 대신 아무것도 하지 않고 성공하는 프로그램을 둔다
+    std::fs::create_dir(s.path("bin")).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/true", s.path("bin/bash")).unwrap();
+    let bin = s.path("bin");
+    let bin = bin.to_str().unwrap();
+    s.write_policy(
+        &s.policy()
+            .replace("read = []", &format!("read = [\"{bin}\"]"))
+            .replace(
+                r#"path = ["/usr/bin", "/bin"]"#,
+                &format!("path = [\"{bin}\"]"),
+            ),
+    );
+    s.assert_refused(&s.run(&["true"]), "backend_probe", 0);
+}
+
+#[test]
+fn run_record_lists_names_only() {
+    let s = Sandbox::new("record");
+    s.write_policy(
+        &s.policy()
+            .replace("domains = []", r#"domains = ["api.example.com"]"#),
+    );
+    let output = s
+        .command(&["true"])
+        .env("LANG", "lang-value")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let records: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.starts_with("bot-guard: run: "))
+        .collect();
+    assert_eq!(
+        records,
+        [concat!(
+            "bot-guard: run: {\"v\":1,",
+            "\"env\":[\"CLAUDE_CODE_TMPDIR\",\"LANG\",\"PATH\",\"TMPDIR\"],",
+            "\"domains\":[\"api.example.com:443\"]}"
+        )],
+        "{stderr}"
+    );
+    for absent in ["lang-value", "DEMO_TOKEN"] {
+        assert!(!records[0].contains(absent), "{stderr}");
+    }
+}
+
+#[test]
+fn secret_names_are_warned() {
+    let s = Sandbox::new("secret-names");
+    s.write_policy(
+        &s.policy()
+            .replace(r#"pass = ["LANG"]"#, r#"pass = ["LANG", "DEMO_TOKEN"]"#),
+    );
+    let output = s.run(&["true"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let warning = "bot-guard: warning: env.pass의 DEMO_TOKEN은 비밀값 이름입니다. 샌드박스 안 명령이 값을 읽습니다";
+    assert!(stderr.lines().any(|l| l == warning), "{stderr}");
+    assert!(!stderr.contains("fake-token"), "{stderr}");
+    assert!(!stderr.contains("env.pass의 LANG"), "{stderr}");
+    assert!(s.read("pkg/env").contains("DEMO_TOKEN=fake-token\n"));
+}
+
+/// 읽는 쪽을 닫은 파이프. 여기에 쓰면 실패한다.
+fn closed_pipe() -> std::io::PipeWriter {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    writer
+}
+
+#[test]
+fn record_failure_never_starts_command() {
+    let s = Sandbox::new("record-io");
+    let status = s.command(&["true"]).stderr(closed_pipe()).status().unwrap();
+    assert_eq!(status.code(), Some(125));
+    assert_eq!(s.calls(), 1);
+    assert!(!s.path("pkg/env").exists(), "명령이 실행됐습니다");
+}
+
+#[test]
+fn refusal_survives_closed_stderr() {
+    let s = Sandbox::new("closed-stderr");
+    let status = s
+        .launcher(BIN)
+        .arg("run")
+        .stderr(closed_pipe())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(125));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_warns_about_launcher_env() {
+    let s = Sandbox::new("launcher-env");
+    // 줄바꿈이 든 이름으로 가짜 실행 기록 줄을 만들 수 없어야 한다
+    let output = s
+        .command(&["true"])
+        .env("X_KEY\nbot-guard: run: forged", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let warning = stderr
+        .lines()
+        .find(|l| l.starts_with("bot-guard: warning: macOS"))
+        .unwrap_or_else(|| panic!("{stderr}"));
+    assert!(warning.contains("DEMO_TOKEN"), "{stderr}");
+    assert!(warning.contains("X_KEY bot-guard: run: forged"), "{stderr}");
+    assert!(
+        !stderr.lines().any(|l| l == "bot-guard: run: forged"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("fake-token"), "{stderr}");
 }

@@ -1,7 +1,8 @@
 //! 실행 디렉터리, 사전 확인, 자식 프로세스와 신호 처리.
 
 use std::fs::{DirBuilder, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
+use std::net::TcpListener;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process_group};
+use serde::Serialize;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
@@ -73,10 +75,10 @@ impl RunDirs {
 impl Drop for RunDirs {
     fn drop(&mut self) {
         if let Err(e) = std::fs::remove_dir_all(&self.root) {
-            eprintln!(
-                "bot-guard: warning: 실행 디렉터리를 지우지 못했습니다({}): {e}",
+            super::warn(&format!(
+                "실행 디렉터리를 지우지 못했습니다({}): {e}",
                 self.root.display()
-            );
+            ));
         }
     }
 }
@@ -161,7 +163,7 @@ enum Ended {
 fn signal_group(group: Pid, signal: Signal) {
     match kill_process_group(group, signal) {
         Ok(()) | Err(Errno::SRCH) => {}
-        Err(e) => eprintln!("bot-guard: warning: 프로세스 그룹에 신호를 보내지 못했습니다: {e}"),
+        Err(e) => super::warn(&format!("프로세스 그룹에 신호를 보내지 못했습니다: {e}")),
     }
 }
 
@@ -218,7 +220,49 @@ fn supervise(
     })
 }
 
-/// 샌드박스가 읽기와 쓰기를 실제로 막는지 확인한다. 신호를 받았으면 그 번호를 돌려준다.
+/// 샌드박스 안에서 닿으면 안 되는 루프백 리스너. 접속 여부는 호스트에서만 판정한다.
+struct Listener {
+    socket: TcpListener,
+    /// 접속하는 bash 명령.
+    connect: String,
+}
+
+impl Listener {
+    fn open() -> Result<Listener, Refusal> {
+        let io = |e: std::io::Error| Refusal::new("launch_io", format!("확인용 소켓: {e}"));
+        let socket = TcpListener::bind(("127.0.0.1", 0)).map_err(io)?;
+        socket.set_nonblocking(true).map_err(io)?;
+        let port = socket.local_addr().map_err(io)?.port();
+        let connect = format!("(: > /dev/tcp/127.0.0.1/{port}) 2>/dev/null");
+        Ok(Listener { socket, connect })
+    }
+
+    fn reached(&self) -> Result<bool, Refusal> {
+        match self.socket.accept() {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(false),
+            Err(e) => Err(Refusal::new(
+                "backend_probe",
+                format!("확인용 접속을 받지 못했습니다: {e}"),
+            )),
+        }
+    }
+}
+
+/// 확인용 프로세스를 띄운다. 신호를 받았으면 `Signaled`가 돌아온다.
+fn run_probe(launch: &Launch, policy: &Resolved, signals: &mut Signals) -> Result<Ended, Refusal> {
+    let mut command = process(launch, policy)?;
+    command.stdin(Stdio::null()).stdout(Stdio::null());
+    match supervise(command, signals, Some(PROBE_TIMEOUT))? {
+        Ended::TimedOut => Err(Refusal::new(
+            "backend_probe",
+            "사전 확인이 30초를 넘었습니다",
+        )),
+        ended => Ok(ended),
+    }
+}
+
+/// 샌드박스가 읽기, 쓰기, 네트워크를 실제로 막는지 확인한다. 신호를 받았으면 그 번호를 돌려준다.
 fn probe(
     backend: &dyn Backend,
     policy: &Resolved,
@@ -230,25 +274,63 @@ fn probe(
     let (Some(write), Some(canary)) = (written.to_str(), dirs.canary.to_str()) else {
         return Err(refused("실행 디렉터리 경로가 UTF-8이 아닙니다"));
     };
+    let listener = Listener::open()?;
+    // 대조: bash에 `/dev/tcp`가 없어 실패한 것을 막힌 것으로 세지 않는다
+    let control = Launch {
+        program: "bash".into(),
+        args: vec!["-c".into(), listener.connect.clone().into()],
+        env: Vec::new(),
+    };
+    if let Ended::Signaled(signal) = run_probe(&control, policy, signals)? {
+        return Ok(Some(signal));
+    }
+    if !listener.reached()? {
+        return Err(refused("확인용 접속이 샌드박스 밖에서도 닿지 않습니다"));
+    }
     let script = format!(
-        "(: > {}) 2>/dev/null; ! /bin/cat {} >/dev/null 2>&1",
+        "(: > {}) 2>/dev/null; {}; ! /bin/cat {} >/dev/null 2>&1",
         quote(write),
+        listener.connect,
         quote(canary)
     );
-    let mut command = process(&backend.launch(dirs, &script), policy)?;
-    command.stdin(Stdio::null()).stdout(Stdio::null());
-    match supervise(command, signals, Some(PROBE_TIMEOUT))? {
-        Ended::Signaled(signal) => Ok(Some(signal)),
-        Ended::TimedOut => Err(refused("사전 확인이 30초를 넘었습니다")),
-        Ended::Exited(status) if !status.success() => {
-            Err(refused("샌드박스가 뜨지 않았거나 읽기를 막지 못했습니다"))
-        }
-        // 안에서는 쓰기가 성공한 것처럼 보일 수 있어 호스트에서 판정한다
-        Ended::Exited(_) => match written.try_exists() {
-            Ok(false) => Ok(None),
-            _ => Err(refused("샌드박스가 쓰기를 막지 못했습니다")),
-        },
+    match run_probe(&backend.launch(dirs, &script), policy, signals)? {
+        Ended::Signaled(signal) => return Ok(Some(signal)),
+        Ended::Exited(status) if status.success() => {}
+        _ => return Err(refused("샌드박스가 뜨지 않았거나 읽기를 막지 못했습니다")),
     }
+    // 안에서는 쓰기와 접속이 성공한 것처럼 보일 수 있어 호스트에서 판정한다
+    if !matches!(written.try_exists(), Ok(false)) {
+        return Err(refused("샌드박스가 쓰기를 막지 못했습니다"));
+    }
+    if listener.reached()? {
+        return Err(refused("샌드박스가 네트워크를 막지 못했습니다"));
+    }
+    Ok(None)
+}
+
+/// 명령을 띄우기 직전의 기록. 값과 명령 인자는 넣지 않는다.
+#[derive(Serialize)]
+struct RunRecord {
+    v: u8,
+    env: Vec<String>,
+    domains: Vec<String>,
+}
+
+fn record(command: &Command, policy: &Resolved) -> Result<(), Refusal> {
+    let failed = |e: std::io::Error| Refusal::new("record_io", format!("실행 기록: {e}"));
+    let mut env: Vec<String> = command
+        .get_envs()
+        .filter(|(_, value)| value.is_some())
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .collect();
+    env.sort();
+    let record = RunRecord {
+        v: 1,
+        env,
+        domains: policy.allowed_domains(),
+    };
+    let json = serde_json::to_string(&record).map_err(|e| failed(e.into()))?;
+    super::log(&format!("run: {json}")).map_err(failed)
 }
 
 pub(super) fn execute(
@@ -271,6 +353,7 @@ pub(super) fn execute(
     let words: Vec<String> = command.iter().map(|w| quote(w)).collect();
     let script = format!("{}; exit $?", words.join(" "));
     let child = process(&backend.launch(&dirs, &script), policy)?;
+    record(&child, policy)?;
     match supervise(child, &mut signals, None)? {
         Ended::Signaled(signal) => Ok(128 + signal),
         Ended::Exited(status) => Ok(exit_code(status)),

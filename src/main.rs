@@ -26,7 +26,8 @@ fn main() -> ExitCode {
     match outcome {
         Ok(code) => ExitCode::from(code),
         Err(refusal) => {
-            eprintln!("bot-guard: refused: {refusal}");
+            // 표준 오류에 쓰지 못해도 종료 코드가 거부를 알린다
+            let _ = sandbox::log(&format!("refused: {refusal}"));
             ExitCode::from(REFUSED)
         }
     }

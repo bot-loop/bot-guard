@@ -165,11 +165,7 @@ impl Backend for Srt {
         .collect();
         let settings = Settings {
             network: Network {
-                allowed_domains: policy
-                    .domains
-                    .iter()
-                    .map(|(host, port)| format!("{host}:{port}"))
-                    .collect(),
+                allowed_domains: policy.allowed_domains(),
                 denied_domains: Vec::new(),
                 strict_allowlist: true,
                 denied_resolved_addresses: DENIED_ADDRESSES,

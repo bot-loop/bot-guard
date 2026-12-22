@@ -7,7 +7,6 @@ mod http;
 mod token;
 
 use std::ffi::OsStr;
-use std::io::Write;
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
@@ -22,7 +21,7 @@ use rustix::process::umask;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
-use crate::sandbox::Refusal;
+use crate::sandbox::{self, Refusal};
 use call::{Proxy, Timeouts};
 use config::Config;
 use http::{Conn, Failure};
@@ -199,8 +198,7 @@ fn accept<S: Conn + Send + 'static>(
 
 /// 표준 오류 한 줄. 표준 오류가 닫혀도 호출 처리는 이어 가야 해서 쓰기 실패를 무시한다.
 fn log(line: &str) {
-    let line = line.replace(char::is_control, " ");
-    let _ = std::io::stderr().write_all(format!("bot-guard: proxy: {line}\n").as_bytes());
+    let _ = sandbox::log(&format!("proxy: {line}"));
 }
 
 #[cfg(test)]

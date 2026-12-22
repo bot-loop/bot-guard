@@ -6,6 +6,7 @@ on:
       - .github/workflows/sandbox-escape.yml
       - scripts/sandbox-launcher.sh
       - scripts/proxy-sandbox.sh
+      - scripts/sandbox-connect.mjs
       - src/sandbox/**
       - src/proxy/**
       - src/main.rs
