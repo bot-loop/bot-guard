@@ -40,7 +40,9 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 |---|---|---|
 | `.github/workflows/ci.yml` | 이 저장소 CI(ubuntu, macOS) | 있음 |
 | `src/lib.rs` | 크레이트 루트 | 있음 |
-| `src/approval/` | 승인 문서 해석과 ed25519 검증 | 계획 |
+| `src/approval/` | 승인 문서 해석과 ed25519 검증 | 있음 |
+| `src/config.rs` | `guard.toml`의 `[approval]` 절(공개 키, 승인자 수, 유효 기간) | 있음 |
+| `testdata/approval/v1/vectors.json` | `bot-approval#7`과 공유하는 테스트 벡터 | 있음 |
 | `src/executor/` | 허용 목록, 1회 실행 저장소, 핸들러(이슈, PR, promote, IP 차단) | 계획 |
 | `src/sandbox/` | 정책 형식과 OS별 백엔드 | 계획 |
 | `src/proxy/` | 읽기 전용 도구 프록시와 MCP 노출 | 계획 |
@@ -66,6 +68,54 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 - `deploy-check`, `ops-board`, `work-bot`: 실행기의 동작(promote, 이슈 생성, PR 열기, IP 차단)을 쓴다
 - `ui-qa`, `work-bot`: 샌드박스 런처와 도구 프록시를 쓴다
 
+## 승인 문서 형식 v1
+
+`bot-approval`이 서명하고 `approval::verify`가 확인한다. `bot-approval#7`은 이 형식을 따라 발급해야 하고, 같은 벡터(`testdata/approval/v1/vectors.json`)로 같은 봉투가 나오는지 확인한다.
+
+봉투(최대 16KiB):
+
+```json
+{"v":1,"key_id":"bot-approval-2027-01","payload":"<base64url 무패딩>","sig":"<base64url 무패딩 64바이트>"}
+```
+
+- 서명 대상은 `b"bot-loop/approval/v1\0"` + payload 바이트. 정규화 JSON이 아니라 payload 바이트 그대로에 서명하고, 검증자는 서명을 확인한 뒤에 payload를 해석한다
+- 앞의 도메인 접두사는 다른 용도의 ed25519 서명을 승인으로 재사용하지 못하게 한다
+- 봉투와 payload 모두 모르는 필드, 중복 키, 뒤에 붙은 바이트(JSON 공백 제외)를 거부한다
+- base64url은 무패딩만 받고 패딩·비정규 꼬리 비트는 거부한다
+
+payload(필드 10개 모두 필수, 키 순서·공백은 서명자 자유):
+
+| 필드 | 타입 | 규칙 |
+|---|---|---|
+| `proposal_id` | 문자열 | 1~128바이트, 제어 문자 없음 |
+| `action` | 문자열 | `^[a-z][a-z0-9_]{0,63}$` |
+| `target` | 문자열 | 1~1024바이트, 제어 문자 없음 |
+| `reason` | 문자열 | 0~4096바이트 |
+| `bound_sha` | 문자열 | 빈 문자열 또는 소문자 16진 40자·64자 |
+| `approvers` | 문자열 배열 | 1~16개, 각 1~128바이트·제어 문자 없음, 서로 다름 |
+| `approved_at` | 정수 | Unix 초(UTC), 0 초과 |
+| `expires_at` | 정수 | Unix 초, `approved_at` 초과, `approved_at + max_ttl_secs` 이하 |
+| `nonce` | 문자열 | 소문자 16진 32자 |
+| `traceparent` | 문자열 | 빈 문자열 또는 W3C `00-<32hex>-<16hex>-<2hex>` |
+
+검사 순서: 길이 → 봉투 → 버전 → 키 → base64 → `verify_strict` → payload → 필드 → 승인 시각(`approved_at ≤ now + clock_skew_secs`) → 만료(`now < expires_at`) → 승인자 수.
+
+키 설정(`guard.toml`):
+
+```toml
+[approval]
+min_approvers = 1
+max_ttl_secs = 86400
+clock_skew_secs = 60
+
+[[approval.keys]]
+id = "bot-approval-2027-01"
+public_key = "<base64url 무패딩 32바이트>"
+```
+
+- 키 여러 개 허용(교체 기간). 키를 지우면 폐기
+- 같은 `id` 두 번, 32바이트 아님, 약한 공개 키, 모르는 필드, 키 없음, `min_approvers` 0, `max_ttl_secs` 0은 설정 오류
+
 ## 검증
 
 ```sh
@@ -76,6 +126,9 @@ cargo test --all-targets --locked
 
 ## 확인한 것과 못 한 것
 
-- 구현 코드가 없어 확인한 동작이 없다
-- CI는 골격(`src/lib.rs`)만 검사한다
-- Linux·macOS 샌드박스는 둘 다 아직 돌려 보지 못했다
+- 승인 문서 검증은 macOS에서 `cargo fmt`, `clippy`, `test`(단위·벡터·proptest)로 확인했다
+- `ed25519-dalek` 3.0.0은 기본 기능만으로 `SigningKey::from_bytes`를 쓸 수 있다. `base64` 0.22의 `URL_SAFE_NO_PAD`는 패딩과 비정규 꼬리 비트를 거부한다(테스트로 확인)
+- `verify_strict`와 `verify`를 바꿔도 실패하는 테스트가 없다. 정상 공개 키로는 작은 위수 R 서명을 만들 수 없고, 약한 공개 키는 설정 단계에서 막기 때문이다. `verify_strict`는 이중 방어다
+- `bot-approval#7`(Go) 서명이 같은 벡터로 같은 봉투를 만드는지는 확인하지 못했다
+- Linux 결과는 CI에서 확인한다. 샌드박스는 둘 다 아직 돌려 보지 못했다
+- 실행기(`bot-guard exec`), nonce 1회 실행, 허용 목록은 아직 없다
