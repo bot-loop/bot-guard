@@ -1,15 +1,18 @@
-//! `guard.toml`의 `[approval]` 절. 설정 오류는 느슨한 기본값으로 바꾸지 않고 거부한다.
+//! `guard.toml`의 `[approval]`과 `[exec]` 절. 설정 오류는 느슨한 기본값으로 바꾸지 않고 거부한다.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ed25519_dalek::VerifyingKey;
 use serde::Deserialize;
 
+use crate::actions::ActionTypes;
 use crate::approval::{ActionDefs, decode_key_bytes};
 
 #[derive(Debug)]
 pub struct GuardConfig {
     pub approval: ApprovalConfig,
+    /// `[exec]` 절. 없으면 실행기를 띄울 수 없다.
+    pub exec: Option<ExecConfig>,
 }
 
 #[derive(Debug)]
@@ -18,7 +21,7 @@ pub struct ApprovalConfig {
     pub max_ttl_secs: i64,
     pub clock_skew_secs: i64,
     pub keys: KeyRing,
-    /// 카드를 다시 만들 때 쓰는 고정 정의. `guard.toml`에는 없어 비어 있고, 비어 있으면 모든 승인이 거부된다.
+    /// 카드를 다시 만들 때 쓰는 고정 정의. `guard.toml`이 아니라 `defs/actions.json`에서 채운다.
     pub actions: ActionDefs,
 }
 
@@ -39,12 +42,51 @@ impl KeyRing {
     }
 }
 
+/// 실행을 허용하는 액션과 그 액션이 참조하는 목록.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecConfig {
+    pub allow: Vec<AllowEntry>,
+    pub lists: Lists,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowEntry {
+    pub action: String,
+    pub version: String,
+    /// 전체 일치, 또는 맨 끝의 `*` 하나로 앞부분 일치.
+    pub targets: Vec<String>,
+    pub approvals: usize,
+}
+
+impl AllowEntry {
+    /// 오류에 적는 이름.
+    pub(crate) fn label(&self) -> String {
+        format!("{}@{}", self.action, self.version)
+    }
+}
+
+/// 정의의 `config.<이름>`이 가리키는 값. 이름이 없는 것과 값이 빈 것은 다르다.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Lists {
+    pub strings: BTreeMap<String, Vec<String>>,
+    pub windows: BTreeMap<String, Vec<Window>>,
+}
+
+/// `[start, end)`, Unix 초.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    pub start: i64,
+    pub end: i64,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConfigError {
     Parse(String),
     DuplicateKeyId(String),
     BadKey { id: String, reason: &'static str },
     BadValue { field: &'static str },
+    BadExec { entry: String, reason: &'static str },
 }
 
 impl std::fmt::Display for ConfigError {
@@ -54,6 +96,9 @@ impl std::fmt::Display for ConfigError {
             Self::DuplicateKeyId(id) => write!(f, "같은 키 id가 두 번 있습니다({id})"),
             Self::BadKey { id, reason } => write!(f, "공개 키가 올바르지 않습니다({id}: {reason})"),
             Self::BadValue { field } => write!(f, "설정 값이 올바르지 않습니다({field})"),
+            Self::BadExec { entry, reason } => {
+                write!(f, "실행기 설정이 올바르지 않습니다({entry}: {reason})")
+            }
         }
     }
 }
@@ -132,16 +177,122 @@ impl TryFrom<RawApprovalConfig> for ApprovalConfig {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawExec {
+    #[serde(default)]
+    allow: Vec<AllowEntry>,
+    #[serde(default)]
+    lists: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    windows: BTreeMap<String, Vec<RawWindow>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWindow {
+    start: toml::value::Datetime,
+    end: toml::value::Datetime,
+}
+
+impl RawWindow {
+    /// 시간대가 없거나 순서가 뒤집혔으면 None.
+    fn read(&self) -> Option<Window> {
+        let time = |t: &toml::value::Datetime| t.to_string().parse::<jiff::Timestamp>().ok();
+        let (start, end) = (time(&self.start)?, time(&self.end)?);
+        // 초 아래는 금지 시간이 넓어지는 쪽으로 맞춘다.
+        let part = i64::from(end.subsec_nanosecond() > 0);
+        (start < end).then_some(Window {
+            start: start.as_second(),
+            end: end.as_second() + part,
+        })
+    }
+}
+
+/// 문자열 목록의 공통 규칙: 요소는 1~1024바이트.
+fn lengths_ok(items: &[String]) -> bool {
+    items.iter().all(|s| (1..=1024).contains(&s.len()))
+}
+
+impl TryFrom<RawExec> for ExecConfig {
+    type Error = ConfigError;
+
+    /// 정의가 필요한 검사는 `exec::Allowlist::new`가 한다.
+    fn try_from(raw: RawExec) -> Result<Self, ConfigError> {
+        let bad = |entry: String, reason| ConfigError::BadExec { entry, reason };
+        if raw.allow.len() > 64 {
+            return Err(ConfigError::BadValue {
+                field: "exec.allow",
+            });
+        }
+        for (i, e) in raw.allow.iter().enumerate() {
+            if raw.allow[..i]
+                .iter()
+                .any(|p| p.action == e.action && p.version == e.version)
+            {
+                return Err(bad(e.label(), "duplicate"));
+            }
+            let stars_ok = e
+                .targets
+                .iter()
+                .all(|t| !t.strip_suffix('*').unwrap_or(t).contains('*'));
+            if !(1..=64).contains(&e.targets.len()) || !lengths_ok(&e.targets) || !stars_ok {
+                return Err(bad(e.label(), "targets"));
+            }
+            if e.approvals > 16 {
+                return Err(ConfigError::BadValue {
+                    field: "exec.allow.approvals",
+                });
+            }
+        }
+        for (name, items) in &raw.lists {
+            let unique = items.iter().collect::<BTreeSet<_>>().len() == items.len();
+            if items.len() > 1024 || !lengths_ok(items) || !unique {
+                return Err(bad(name.clone(), "list_value"));
+            }
+        }
+        let mut windows = BTreeMap::new();
+        for (name, items) in raw.windows {
+            let read = items.iter().map(RawWindow::read).collect::<Option<_>>();
+            let read = read.ok_or_else(|| bad(name.clone(), "window"))?;
+            windows.insert(name, read);
+        }
+        Ok(ExecConfig {
+            allow: raw.allow,
+            lists: Lists {
+                strings: raw.lists,
+                windows,
+            },
+        })
+    }
+}
+
+/// 실행 파일에 넣은 정의에서 카드 대조용 정의를 만든다.
+fn pinned_card_defs() -> Result<ActionDefs, ConfigError> {
+    let bad = |entry| ConfigError::BadExec {
+        entry,
+        reason: "definitions",
+    };
+    ActionTypes::pinned()
+        .map_err(|e| bad(e.to_string()))?
+        .card_defs()
+        .map_err(|e| bad(e.to_string()))
+}
+
 impl GuardConfig {
     pub fn from_toml_str(s: &str) -> Result<GuardConfig, ConfigError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct RawGuard {
             approval: RawApprovalConfig,
+            exec: Option<RawExec>,
         }
         let raw: RawGuard = toml::from_str(s).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        let mut approval: ApprovalConfig = raw.approval.try_into()?;
+        approval.actions = pinned_card_defs()?;
         Ok(GuardConfig {
-            approval: raw.approval.try_into()?,
+            approval,
+            exec: raw.exec.map(ExecConfig::try_from).transpose()?,
         })
     }
 }
@@ -264,5 +415,152 @@ mod tests {
             GuardConfig::from_toml_str("").unwrap_err(),
             ConfigError::Parse(_)
         ));
+    }
+
+    fn exec(toml: &str) -> Result<ExecConfig, ConfigError> {
+        let toml = format!("{}\n{toml}", toml_with(HEAD, &[("a", PK1)]));
+        GuardConfig::from_toml_str(&toml).map(|cfg| cfg.exec.expect("[exec] 절이 있음"))
+    }
+
+    fn allow(version: &str, targets: &str, approvals: usize) -> String {
+        format!(
+            "[[exec.allow]]\naction = \"create_issue\"\nversion = \"{version}\"\ntargets = {targets}\napprovals = {approvals}\n"
+        )
+    }
+
+    fn bad(entry: &str, reason: &'static str) -> ConfigError {
+        ConfigError::BadExec {
+            entry: entry.into(),
+            reason,
+        }
+    }
+
+    #[test]
+    fn exec_section_is_optional_and_definitions_are_pinned() {
+        let cfg = GuardConfig::from_toml_str(&toml_with(HEAD, &[("a", PK1)])).unwrap();
+        assert_eq!(cfg.exec, None);
+        let actions = cfg.approval.actions;
+        assert!(actions.get("create_issue", "6aa4853a8d67f1db").is_some());
+        assert!(actions.get("create_issue", "0123456789abcdef").is_none());
+        // 빈 절은 아무 액션도 허용하지 않는다.
+        assert_eq!(exec("[exec]").unwrap().allow, []);
+    }
+
+    #[test]
+    fn allow_entry_table() {
+        let many = |n: usize| {
+            let items: Vec<_> = (0..n).map(|i| format!("\"t{i}\"")).collect();
+            format!("[{}]", items.join(","))
+        };
+        let long = |n: usize| format!("[\"{}\"]", "t".repeat(n));
+        for targets in ["[\"a/b\"]", "[\"a/*\"]", "[\"*\"]", &many(64), &long(1024)] {
+            assert!(exec(&allow("v", targets, 16)).is_ok(), "{targets}");
+        }
+        for targets in [
+            "[]",
+            "[\"\"]",
+            "[\"a*b\"]",
+            "[\"*/b\"]",
+            "[\"a/**\"]",
+            &many(65),
+            &long(1025),
+        ] {
+            let err = exec(&allow("v", targets, 1)).unwrap_err();
+            assert_eq!(err, bad("create_issue@v", "targets"), "{targets}");
+        }
+        assert_eq!(
+            exec(&allow("v", "[\"a\"]", 17)).unwrap_err(),
+            ConfigError::BadValue {
+                field: "exec.allow.approvals"
+            }
+        );
+        let twice = allow("v", "[\"a\"]", 1) + &allow("v", "[\"b\"]", 2);
+        assert_eq!(
+            exec(&twice).unwrap_err(),
+            bad("create_issue@v", "duplicate")
+        );
+        let versions = |n: usize| -> String {
+            (0..n)
+                .map(|i| allow(&format!("v{i}"), "[\"a\"]", 1))
+                .collect()
+        };
+        assert_eq!(exec(&versions(64)).unwrap().allow.len(), 64);
+        assert_eq!(
+            exec(&versions(65)).unwrap_err(),
+            ConfigError::BadValue {
+                field: "exec.allow"
+            }
+        );
+    }
+
+    #[test]
+    fn exec_unknown_keys_are_refused() {
+        for toml in [
+            "[exec]\nextra = 1".to_owned(),
+            allow("v", "[\"a\"]", 1) + "handler = \"create_issue\"\n",
+            "[[exec.windows.w]]\nstart = 2027-01-01T00:00:00Z\nend = 2027-01-02T00:00:00Z\nnote = 1"
+                .to_owned(),
+        ] {
+            let err = exec(&toml).unwrap_err();
+            assert!(matches!(err, ConfigError::Parse(_)), "{toml}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn list_table() {
+        let many = |n: usize| {
+            let items: Vec<_> = (0..n).map(|i| format!("\"t{i}\"")).collect();
+            format!("[{}]", items.join(","))
+        };
+        let long = |n: usize| format!("[\"{}\"]", "t".repeat(n));
+        for (list, ok) in [
+            ("[]", true),
+            ("[\"a\", \"b\"]", true),
+            ("[\"a\", \"a\"]", false),
+            ("[\"\"]", false),
+            (&long(1024), true),
+            (&long(1025), false),
+            (&many(1024), true),
+            (&many(1025), false),
+        ] {
+            match exec(&format!("[exec.lists]\nx = {list}")) {
+                Ok(cfg) => assert!(ok && cfg.lists.strings.contains_key("x"), "{list}"),
+                Err(e) => assert!(!ok && e == bad("x", "list_value"), "{list}: {e:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn window_table() {
+        let window = |start: &str, end: &str| {
+            exec(&format!("[[exec.windows.w]]\nstart = {start}\nend = {end}"))
+                .map(|cfg| cfg.lists.windows["w"].clone())
+        };
+        let utc = window("2027-01-15T08:00:00Z", "2027-01-15T08:00:10Z").unwrap();
+        let want = Window {
+            start: 1_800_000_000,
+            end: 1_800_000_010,
+        };
+        assert_eq!(utc, [want]);
+        let offset = window("2027-01-15T17:00:00+09:00", "2027-01-15T08:00:10Z").unwrap();
+        assert_eq!(offset, [want]);
+        // 초 아래는 금지 시간을 넓힌다.
+        let fraction = window("2027-01-15T08:00:00.9Z", "2027-01-15T08:00:09.1Z").unwrap();
+        assert_eq!(fraction, [want]);
+        for (start, end) in [
+            ("2027-01-15T08:00:00Z", "2027-01-15T08:00:00Z"),
+            ("2027-01-15T08:00:01Z", "2027-01-15T08:00:00Z"),
+            ("2027-01-15T08:00:00", "2027-01-16T08:00:00Z"),
+            ("2027-01-15", "2027-01-16T08:00:00Z"),
+            ("2027-01-15T08:00:00Z", "08:00:00"),
+        ] {
+            assert_eq!(
+                window(start, end).unwrap_err(),
+                bad("w", "window"),
+                "{start}"
+            );
+        }
+        let none = exec("[exec.windows]\nw = []").unwrap();
+        assert_eq!(none.lists.windows["w"], []);
     }
 }
