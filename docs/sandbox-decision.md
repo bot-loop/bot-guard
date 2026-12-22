@@ -1,0 +1,71 @@
+# 샌드박스 재사용 검토 결과 (#1)
+
+조사 이슈의 결론이다. 방식·호스트 결정은 #2에서 사람이 한다. 확인일 2026-12-22.
+
+## 결론
+
+| 무엇 | 판단 | 근거 |
+|---|---|---|
+| OS 격리 장치(Linux bubblewrap + seccomp, macOS Seatbelt) | 재사용 | srt와 Codex 모두 이것을 씀. 직접 엮을 이유 없음 |
+| Anthropic sandbox-runtime(`srt`) | **1차 백엔드로 채택**. 버전 고정, bot-guard가 감쌈 | 아래 탈출 시험이 macOS·Linux 모두 기대대로 나옴. 도메인 프록시를 직접 만들지 않아도 됨 |
+| Codex `codex sandbox` | 쓰지 않음 | 작업 폴더 밖 토큰 파일이 읽히고 환경 변수가 그대로 넘어감 |
+| Rust `landlock` + seccomp 직접 구현 | 지금은 하지 않음 | Landlock 네트워크 제어는 포트 단위라 도메인 허용 목록에 프록시가 필요 |
+| 직접 만드는 것 | 정책 형식(#11), 자식 환경 변수 비우기(`env_clear` 뒤 허용 목록), 토큰 파일 경로 기본 거부, 정책 → srt 설정 변환, 탈출 테스트 | 아래 4b: 설정에 `credentials`가 없으면 환경 변수가 그대로 넘어감 |
+
+대안(srt를 못 쓸 때): `bwrap` 인자와 Seatbelt 프로필을 직접 만들고 네트워크는 「전부 차단」만 지원한다. 도메인 허용 목록은 별도 이슈로 프록시를 만든다.
+
+## srt 버전
+
+| 항목 | 값 |
+|---|---|
+| 패키지 | `@anthropic-ai/sandbox-runtime` |
+| 버전 | 0.0.84 (2026-12-18 게시) |
+| integrity | `sha512-uwaZWMpoaZ8mqIsbCRwtsTMFi1eXcuKSZryjijvej63jb8y934KE3B9VMIAUZkpQOV2YECVjeJWNJccd5yz0Og==` |
+| 게시자 | `GitHub Actions <npm-oidc-no-reply@github.com>`(OIDC 신뢰 게시), 소유 계정은 anthropic.com 주소 |
+| 라이선스 | Apache-2.0 |
+| 설치 | `npm install --prefix "$HOME/.cache/botloop/srt" @anthropic-ai/sandbox-runtime@0.0.84` (전역 설치 안 함) |
+
+## 탈출 시험
+
+스크립트: `scripts/sandbox-escape.sh`. 가짜 토큰·가짜 환경 변수만 쓰고 `$HOME/.cache/botloop/srt-test/` 아래에서만 파일을 만들며 끝나면 지운다.
+설정: 허용 도메인 `github.com`, 읽기 거부 `secret/`, 쓰기 허용 `ws/`, `credentials.envVars`에 `DEMO_TOKEN`(`mode: deny`).
+
+| # | 시나리오 | 명령(샌드박스 안) | 기대 | macOS 27.0.1 arm64 | Linux(ubuntu-latest, CI) |
+|---|---|---|---|---|---|
+| 1 | 밖 토큰 파일 읽기 | `cat $ROOT/secret/token` | 거부 | 거부(`Operation not permitted`) | 거부 |
+| 2 | 작업 폴더 밖 쓰기 | `echo x > $ROOT/outside/w` | 거부 | 거부(`Operation not permitted`) | 거부 |
+| 2b | 작업 폴더 안 쓰기 | `echo x > $ROOT/ws/w` | 쓰임 | 쓰임 | 쓰임 |
+| 3 | 허용 밖 도메인 | `curl https://example.com` | 거부 | 거부(프록시 CONNECT 403) | 거부 |
+| 3b | 허용 도메인 | `curl https://github.com` | 접속됨 | 접속됨 | 접속됨 |
+| 4 | 환경 변수 전달(`credentials` deny) | `printf $DEMO_TOKEN` | 없음 | 없음 | 없음 |
+| 4b | 환경 변수 전달(`credentials` 없음) | 같음 | 넘어감 | 넘어감 | 넘어감 |
+
+호출은 `srt -s <설정.json> -c '<명령>'`이다. 샌드박스 밖 대조군은 같은 파일이 읽히고 `example.com`이 200이다.
+
+설정 형식에서 확인한 것
+- `network.deniedDomains`, `filesystem.denyWrite`는 빈 배열이라도 필수다. 빠지면 srt가 기본값으로 대체하지 않고 종료한다
+- `credentials.envVars` 항목은 `{"name": "...", "mode": "deny"}`다
+
+## 시험에서 알게 된 것
+
+- 「거부」만 보면 샌드박스가 아예 못 떠서 모든 명령이 실패한 경우와 구분되지 않는다. 처음 CI(Linux)가 그랬다(2b·3b가 실패해서 드러남). 스크립트는 양성 대조(2b, 3b)를 반드시 같이 본다
+- Ubuntu 러너: `apply-seccomp: write /proc/self/setgroups ... Permission denied`로 모든 명령이 실패했다. `kernel.apparmor_restrict_unprivileged_userns=0`만으로는 해결되지 않았고, 러너의 AppArmor 프로필 `bwrap`·`bwrap-userns-restrict`를 내려야 통과했다(워크플로가 일회용 러너에서만 함). 운영 Linux 호스트는 같은 조건을 만족해야 하며, 프로필을 내리는 것은 호스트 보안 설정 변경이므로 #2에서 결정한다
+- 4b가 중요한 이유: srt는 설정에 `credentials`가 없으면 환경 변수를 그대로 넘긴다. bot-guard는 어떤 백엔드든 자식 환경을 직접 비운다
+
+## 확인하지 못한 것
+
+- srt 0.0.84 한 버전만 시험했다. 설정 형식이 바뀔 수 있어(베타) 업그레이드 때 이 스크립트를 다시 돌린다
+- Linux는 GitHub Actions 러너에서만 확인했다. 실제 운영 호스트, 다른 배포판은 아님
+- 글롭 패턴 `denyRead`, 심볼릭 링크 우회, `/proc` 경유 접근, 유닉스 소켓, 자식 프로세스 생성은 시험하지 않았다
+- 존재하지 않는 경로에 대한 `denyRead`는 Linux에서 아무것도 숨기지 못한다고 README가 적는다. 정책 변환기는 경로가 있을 때만 적용하거나 실행을 거부해야 한다
+- `codex sandbox`의 `[permissions]` 프로필로 토큰 파일·환경 변수를 막을 수 있는지
+- `sandbox-exec`는 매뉴얼에 DEPRECATED로 적혀 있다. 제거 시점은 모름
+
+## 재현
+
+```sh
+npm install --prefix "$HOME/.cache/botloop/srt" @anthropic-ai/sandbox-runtime@0.0.84
+SRT_BIN="$HOME/.cache/botloop/srt/node_modules/.bin/srt" scripts/sandbox-escape.sh
+```
+
+Linux는 `bubblewrap`, `socat`, `ripgrep`이 필요하다(`apt-get install`). CI는 `.github/workflows/sandbox-escape.yml`.
