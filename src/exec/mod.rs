@@ -3,6 +3,7 @@
 
 mod allow;
 pub mod handlers;
+mod record;
 mod store;
 mod verdict;
 
@@ -13,6 +14,7 @@ use crate::approval::{self, Approval, ApprovalError};
 use crate::config::ApprovalConfig;
 pub use allow::Allowlist;
 use handlers::{ExecuteError, Resolver};
+pub use record::{Record, RecordError};
 use store::Store;
 pub use store::{Row, StoreError, create_store};
 pub use verdict::{State, Verdict};
@@ -277,6 +279,30 @@ impl Executor {
 
     pub fn find(&self, nonce: &str) -> Result<Option<Row>, StoreError> {
         self.lock()?.find(nonce)
+    }
+
+    /// 저장한 행과 봉투로 만든 공통 기록. 행이 없거나 `started`면 None.
+    pub fn record(&self, nonce: &str) -> Result<Option<Record>, StoreError> {
+        let store = self.lock()?;
+        let Some(row) = store.find(nonce)? else {
+            return Ok(None);
+        };
+        // 키를 폐기해 검증하지 못하면 행에 있는 값만 적는다.
+        let approval = approval::verify(&store.envelope(nonce)?, &self.cfg, row.claimed_at)
+            .ok()
+            .map(|verified| verified.approval);
+        let now = (self.clock)();
+        Ok(Record::executed(&row, approval.as_ref(), now))
+    }
+
+    /// 저장소에 남지 않는 거부의 공통 기록. `at`은 요청을 받은 시각이고, 봉투를 그 시각으로 다시 검증한다.
+    pub fn refusal_record(&self, envelope: &[u8], why: &Refusal, at: i64) -> Record {
+        let approval = match why {
+            // 잠금을 기다리는 사이 만료된 건은 `at`으로 검증하면 통과하므로 거부한 이유를 따른다.
+            Refusal::Approval(e) => Err(e.clone()),
+            _ => approval::verify(envelope, &self.cfg, at).map(|verified| verified.approval),
+        };
+        Record::refused(why, approval.as_ref(), at)
     }
 
     /// 사람이 `unknown`을 확정한다. 확정해도 그 승인은 다시 실행되지 않는다.

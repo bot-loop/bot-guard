@@ -2,16 +2,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::allow::{self, Endpoint, is_segment};
 use crate::sandbox::Refusal;
 
 const MAX_CONFIG_BYTES: usize = 65536;
 const MAX_FILE_PATH_BYTES: usize = 1024;
+const MAX_DESCRIPTION_BYTES: usize = 512;
 /// JSON 정수를 손실 없이 주고받는 상한(2^53 - 1).
 const MAX_INTEGER: i64 = 9_007_199_254_740_991;
 
@@ -19,8 +21,16 @@ const MAX_INTEGER: i64 = 9_007_199_254_740_991;
 #[serde(deny_unknown_fields)]
 struct RawConfig {
     version: i64,
+    limits: RawLimits,
     upstreams: BTreeMap<String, RawUpstream>,
     tools: Vec<RawTool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLimits {
+    body_bytes: i64,
+    calls_per_minute: i64,
 }
 
 #[derive(Deserialize)]
@@ -35,6 +45,7 @@ struct RawUpstream {
 #[serde(deny_unknown_fields)]
 struct RawTool {
     name: String,
+    description: String,
     upstream: String,
     path: String,
     args: BTreeMap<String, RawArg>,
@@ -53,8 +64,17 @@ enum RawArg {
 /// 값 규칙까지 통과한 설정.
 #[derive(Debug)]
 pub struct Config {
+    pub(super) limits: Limits,
     upstreams: BTreeMap<String, Upstream>,
     tools: BTreeMap<String, Tool>,
+}
+
+/// 모든 도구와 호출자가 함께 쓰는 상한.
+#[derive(Debug)]
+pub(super) struct Limits {
+    /// 호출자에게 주는 본문의 바이트. JSON으로 감싸기 전 길이.
+    pub(super) body_bytes: usize,
+    pub(super) calls_per_minute: usize,
 }
 
 #[derive(Debug)]
@@ -66,6 +86,8 @@ pub(super) struct Upstream {
 
 #[derive(Debug)]
 pub(super) struct Tool {
+    /// 설정을 쓰는 사람이 적은 글. 에이전트가 도구를 고를 때 읽는다.
+    pub(super) description: String,
     pub(super) upstream: String,
     pub(super) endpoint: &'static Endpoint,
     path: Vec<Part>,
@@ -106,9 +128,41 @@ impl Arg {
                 .map(str::to_owned),
         }
     }
+
+    /// 호출자에게 주는 안내. 판정은 `accept`가 한다.
+    fn schema(&self) -> Value {
+        match self {
+            Arg::OneOf(values) => json!({ "type": "string", "enum": values }),
+            Arg::Integer { min, max } => {
+                json!({ "type": "integer", "minimum": min, "maximum": max })
+            }
+            Arg::Segment => json!({ "type": "string", "pattern": "^[A-Za-z0-9._-]{1,128}$" }),
+            Arg::FilePath => json!({
+                "type": "string",
+                "maxLength": MAX_FILE_PATH_BYTES,
+                "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$",
+            }),
+        }
+    }
 }
 
 impl Tool {
+    /// 인자의 JSON Schema(2020-12).
+    pub(super) fn input_schema(&self) -> Value {
+        let properties: Map<String, Value> = self
+            .args
+            .iter()
+            .map(|(name, arg)| (name.clone(), arg.schema()))
+            .collect();
+        let required: Vec<&String> = self.args.keys().collect();
+        json!({
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false,
+        })
+    }
+
     /// 인자를 검사하고 경로와 쿼리를 만든다. 규칙에 맞지 않으면 None.
     pub(super) fn path(&self, args: &Map<String, Value>) -> Option<String> {
         if args.len() != self.args.len() {
@@ -164,6 +218,7 @@ fn malformed(source: &str, error: &toml::de::Error) -> Refusal {
 
 /// serde는 필드 순서대로 담은 배열도 구조체로 해석해 필드 이름 검사를 건너뛴다.
 fn only_tables(table: &toml::Table) -> bool {
+    let limits = table.get("limits").is_some_and(toml::Value::is_table);
     let upstreams = table
         .get("upstreams")
         .and_then(toml::Value::as_table)
@@ -178,7 +233,7 @@ fn only_tables(table: &toml::Table) -> bool {
                     .is_some_and(|args| args.values().all(toml::Value::is_table))
             })
         });
-    upstreams && tools
+    limits && upstreams && tools
 }
 
 impl Config {
@@ -196,12 +251,13 @@ impl Config {
         if !only_tables(&table) {
             return Err(Refusal::new(
                 "config_malformed",
-                "upstreams, tools, args의 항목은 테이블이어야 합니다",
+                "limits와 upstreams, tools, args의 항목은 테이블이어야 합니다",
             ));
         }
         if raw.version != 1 {
             return Err(Refusal::new("config_version", "version은 1만 받습니다"));
         }
+        let limits = limits(&raw.limits)?;
 
         if raw.upstreams.is_empty() {
             return Err(Refusal::new("config_upstream", "상류가 없습니다"));
@@ -269,13 +325,22 @@ impl Config {
                 format!("{name}: 쓰는 도구가 없습니다"),
             ));
         }
-        Ok(Config { upstreams, tools })
+        Ok(Config {
+            limits,
+            upstreams,
+            tools,
+        })
     }
 
     pub(super) fn tool(&self, name: &str) -> Option<(&str, &Tool)> {
         self.tools
             .get_key_value(name)
             .map(|(name, tool)| (name.as_str(), tool))
+    }
+
+    /// 이름순.
+    pub(super) fn tools(&self) -> impl Iterator<Item = (&str, &Tool)> {
+        self.tools.iter().map(|(name, tool)| (name.as_str(), tool))
     }
 
     /// `parse`가 도구의 상류가 있는 이름인지 확인했다.
@@ -290,7 +355,28 @@ impl Config {
     }
 }
 
+fn limits(raw: &RawLimits) -> Result<Limits, Refusal> {
+    let within = |name: &str, value: i64, range: RangeInclusive<usize>| {
+        usize::try_from(value)
+            .ok()
+            .filter(|value| range.contains(value))
+            .ok_or_else(|| {
+                let (min, max) = range.into_inner();
+                Refusal::new("config_limits", format!("{name}: {min}~{max}만 받습니다"))
+            })
+    };
+    Ok(Limits {
+        body_bytes: within("body_bytes", raw.body_bytes, 1024..=1_048_576)?,
+        calls_per_minute: within("calls_per_minute", raw.calls_per_minute, 1..=600)?,
+    })
+}
+
 fn tool(raw: RawTool) -> Result<Tool, &'static str> {
+    if !(1..=MAX_DESCRIPTION_BYTES).contains(&raw.description.len())
+        || raw.description.contains(char::is_control)
+    {
+        return Err("description은 제어 문자 없는 1~512바이트여야 합니다");
+    }
     let mut args = BTreeMap::new();
     for (name, arg) in raw.args {
         if !is_name(&name) {
@@ -370,6 +456,7 @@ fn tool(raw: RawTool) -> Result<Tool, &'static str> {
         return Err("path에 쓰지 않은 인자가 있습니다");
     }
     Ok(Tool {
+        description: raw.description,
         upstream: raw.upstream,
         endpoint,
         path,
@@ -441,7 +528,6 @@ fn is_base_url(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     const EXAMPLE: &str = include_str!("../../testdata/proxy/proxy.toml");
 
@@ -532,9 +618,10 @@ mod tests {
     /// 상류 하나와 도구 하나인 설정. `args`는 `[tools.args]` 아래의 줄.
     fn tool_config(accept: &str, path: &str, args: &str) -> String {
         format!(
-            "version = 1\n[upstreams.up]\nbase_url = \"https://example.com\"\n\
+            "version = 1\n[limits]\nbody_bytes = 1024\ncalls_per_minute = 1\n\
+             [upstreams.up]\nbase_url = \"https://example.com\"\n\
              token_file = \"/t\"\naccept = \"{accept}\"\n[[tools]]\nname = \"t\"\n\
-             upstream = \"up\"\npath = \"{path}\"\n[tools.args]\n{args}"
+             description = \"d\"\nupstream = \"up\"\npath = \"{path}\"\n[tools.args]\n{args}"
         )
     }
 
@@ -826,6 +913,7 @@ mod tests {
     #[test]
     fn built_target_is_checked_again() {
         let tool = |value: &str| Tool {
+            description: "d".into(),
             upstream: "up".into(),
             endpoint: allow::find("/repos/{repo}/contents/{path}").unwrap(),
             path: ["repos", "o", "r", "contents"]
@@ -933,9 +1021,11 @@ mod tests {
         assert_eq!(code(&segment), "config_malformed");
 
         let upstream_array = r#"version = 1
+limits = { body_bytes = 1024, calls_per_minute = 1 }
 upstreams = { github = ["https://api.github.com", "/t", "a/b"] }
 [[tools]]
 name = "a"
+description = "d"
 upstream = "github"
 path = "/a"
 args = {}
@@ -986,6 +1076,121 @@ args = {}
         assert_eq!(large.len(), 65537);
         assert_eq!(code(&large), "config_too_large");
         assert!(Config::parse(&large.as_bytes()[..65536]).is_ok());
+    }
+
+    #[test]
+    fn limits_rules() {
+        let body = "body_bytes = 49152";
+        let calls = "calls_per_minute = 60";
+        for (from, to) in [
+            (body, "body_bytes = 1024"),
+            (body, "body_bytes = 1048576"),
+            (calls, "calls_per_minute = 1"),
+            (calls, "calls_per_minute = 600"),
+        ] {
+            assert!(Config::parse(edited(from, to).as_bytes()).is_ok(), "{to}");
+        }
+        for (from, to, expected) in [
+            (body, "body_bytes = 1023", "config_limits"),
+            (body, "body_bytes = 1048577", "config_limits"),
+            (body, "body_bytes = -1", "config_limits"),
+            (body, "body_bytes = \"49152\"", "config_malformed"),
+            (body, "", "config_malformed"),
+            (calls, "calls_per_minute = 0", "config_limits"),
+            (calls, "calls_per_minute = 601", "config_limits"),
+            (calls, "", "config_malformed"),
+            (
+                calls,
+                "calls_per_minute = 60\nburst = 1",
+                "config_malformed",
+            ),
+        ] {
+            assert_eq!(code(&edited(from, to)), expected, "{to:?}");
+        }
+        let table = "[limits]\nbody_bytes = 49152\ncalls_per_minute = 60\n";
+        for to in ["", "limits = [1024, 1]\n"] {
+            assert_eq!(code(&edited(table, to)), "config_malformed", "{to:?}");
+        }
+    }
+
+    #[test]
+    fn description_rules() {
+        let line = EXAMPLE
+            .lines()
+            .find(|line| line.starts_with("description = "))
+            .unwrap();
+        let config = |description: &str| {
+            Config::parse(edited(line, &format!("description = {description}")).as_bytes())
+        };
+        let max = "a".repeat(512);
+        for good in ["a", "이슈 하나의 제목, 본문, 상태", max.as_str()] {
+            let config = config(&format!("\"{good}\"")).unwrap();
+            let (_, tool) = config.tool("github_get_issue").unwrap();
+            assert_eq!(tool.description, good);
+        }
+        let over = format!("\"{max}a\"");
+        let wide = format!("\"{}\"", "가".repeat(171));
+        for bad in [
+            "\"\"",
+            "\"a\\nb\"",
+            "\"a\\tb\"",
+            "\"a\\u001bb\"",
+            "\"a\\u007fb\"",
+            "\"a\\u0085b\"",
+            over.as_str(),
+            wide.as_str(),
+        ] {
+            assert_eq!(config(bad).unwrap_err().code, "config_tool", "{bad}");
+        }
+        assert_eq!(code(&edited(line, "")), "config_malformed");
+    }
+
+    #[test]
+    fn input_schema_matches_kinds() {
+        let config = github();
+        let schema = |name: &str| config.tool(name).unwrap().1.input_schema();
+        let repo = json!({"type": "string", "enum": ["example-org/example-repo"]});
+        let segment = json!({"type": "string", "pattern": "^[A-Za-z0-9._-]{1,128}$"});
+        assert_eq!(
+            schema("read_file"),
+            json!({
+                "type": "object",
+                "properties": {
+                    "repo": repo,
+                    "path": {
+                        "type": "string",
+                        "maxLength": 1024,
+                        "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$",
+                    },
+                    "ref": segment,
+                },
+                "required": ["path", "ref", "repo"],
+                "additionalProperties": false,
+            })
+        );
+        assert_eq!(
+            schema("read_issue"),
+            json!({
+                "type": "object",
+                "properties": {
+                    "repo": repo,
+                    "number": {"type": "integer", "minimum": 1, "maximum": 9_007_199_254_740_991_i64},
+                },
+                "required": ["number", "repo"],
+                "additionalProperties": false,
+            })
+        );
+        let source = tool_config("a/b", "/v1/queries/a", "");
+        let config = Config::parse(source.as_bytes()).unwrap();
+        assert_eq!(
+            config.tool("t").unwrap().1.input_schema(),
+            json!({
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false,
+            })
+        );
     }
 
     #[test]

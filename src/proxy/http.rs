@@ -49,6 +49,8 @@ pub(super) enum Failure {
     BodyTooLarge,
     HeadTooLarge,
     UnsupportedMediaType,
+    /// 다시 부를 수 있을 때까지의 초
+    RateLimited(u64),
     UpstreamRedirect(u16),
     UpstreamStatus(u16),
     UpstreamNotFile,
@@ -71,6 +73,7 @@ impl Failure {
             Failure::RequestTimeout => 408,
             Failure::BodyTooLarge => 413,
             Failure::UnsupportedMediaType => 415,
+            Failure::RateLimited(_) => 429,
             Failure::HeadTooLarge => 431,
             Failure::UpstreamRedirect(_)
             | Failure::UpstreamStatus(_)
@@ -95,6 +98,7 @@ impl Failure {
             Failure::RequestTimeout => "request_timeout",
             Failure::BodyTooLarge | Failure::HeadTooLarge => "request_too_large",
             Failure::UnsupportedMediaType => "unsupported_media_type",
+            Failure::RateLimited(_) => "rate_limited",
             Failure::UpstreamRedirect(_) => "upstream_redirect",
             Failure::UpstreamStatus(_) => "upstream_status",
             Failure::UpstreamNotFile => "upstream_not_file",
@@ -110,8 +114,12 @@ impl Failure {
 
     pub(super) fn reply(self) -> Reply {
         let mut error = serde_json::json!({ "code": self.code() });
-        if let Failure::UpstreamRedirect(status) | Failure::UpstreamStatus(status) = self {
-            error["status"] = status.into();
+        match self {
+            Failure::UpstreamRedirect(status) | Failure::UpstreamStatus(status) => {
+                error["status"] = status.into();
+            }
+            Failure::RateLimited(seconds) => error["retry_after_seconds"] = seconds.into(),
+            _ => {}
         }
         Reply {
             http: self.http(),
@@ -155,14 +163,23 @@ fn read_some(
     }
 }
 
-/// 본문만 돌려준다. `host`가 있으면 Host 헤더와 같아야 한다.
+/// 받는 요청 둘. 그 밖의 메서드와 경로는 거부한다.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Inbound {
+    /// `POST /v1/call`의 본문
+    Call(Vec<u8>),
+    /// `GET /v1/tools`
+    Tools,
+}
+
+/// `host`가 있으면 Host 헤더와 같아야 한다.
 pub(super) fn read_request(
     stream: &mut impl Conn,
     host: Option<&str>,
     deadline: Instant,
-) -> Result<Vec<u8>, Failure> {
+) -> Result<Inbound, Failure> {
     let mut buffer = Vec::new();
-    let (head_len, body_len) = loop {
+    let (head_len, head) = loop {
         read_some(stream, &mut buffer, deadline)?;
         let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
         let mut request = httparse::Request::new(&mut headers);
@@ -175,20 +192,31 @@ pub(super) fn read_request(
             Err(_) => return Err(Failure::BadRequest),
         }
     };
+    let Head::Call(body_len) = head else {
+        return Ok(Inbound::Tools);
+    };
     while buffer.len() - head_len < body_len {
         read_some(stream, &mut buffer, deadline)?;
     }
-    Ok(buffer[head_len..head_len + body_len].to_vec())
+    Ok(Inbound::Call(
+        buffer[head_len..head_len + body_len].to_vec(),
+    ))
 }
 
-/// 요청 줄과 헤더를 검사하고 본문 길이를 돌려준다.
-fn check_head(request: &httparse::Request, host: Option<&str>) -> Result<usize, Failure> {
-    if request.method != Some("POST") {
-        return Err(Failure::MethodNotAllowed);
-    }
-    if request.path != Some("/v1/call") {
-        return Err(Failure::NotFound);
-    }
+/// 검사를 통과한 요청 줄과 헤더.
+enum Head {
+    /// 본문 길이
+    Call(usize),
+    Tools,
+}
+
+fn check_head(request: &httparse::Request, host: Option<&str>) -> Result<Head, Failure> {
+    let tools = match (request.method, request.path) {
+        (Some("POST"), Some("/v1/call")) => false,
+        (Some("GET"), Some("/v1/tools")) => true,
+        (Some("POST"), path) if path != Some("/v1/tools") => return Err(Failure::NotFound),
+        _ => return Err(Failure::MethodNotAllowed),
+    };
     let values = |name: &str| -> Vec<&[u8]> {
         request
             .headers
@@ -203,6 +231,11 @@ fn check_head(request: &httparse::Request, host: Option<&str>) -> Result<usize, 
     }
     if host.is_some_and(|host| values("host") != [host.as_bytes()]) {
         return Err(Failure::OriginRefused);
+    }
+    if tools {
+        let no_body = values("transfer-encoding").is_empty()
+            && matches!(values("content-length")[..], [] | [b"0"]);
+        return no_body.then_some(Head::Tools).ok_or(Failure::BadRequest);
     }
     let json = matches!(values("content-type")[..], [value]
     if value.split(|&b| b == b';').next().is_some_and(|media| {
@@ -225,6 +258,7 @@ fn check_head(request: &httparse::Request, host: Option<&str>) -> Result<usize, 
         .ok()
         .and_then(|l| l.parse().ok())
         .filter(|&l| l <= MAX_BODY_BYTES)
+        .map(Head::Call)
         .ok_or(Failure::BodyTooLarge)
 }
 
@@ -285,7 +319,10 @@ mod tests {
             Instant::now() + Duration::from_secs(5),
         );
         drop(done);
-        result
+        result.map(|inbound| match inbound {
+            Inbound::Call(body) => body,
+            Inbound::Tools => panic!("본문이 없는 요청"),
+        })
     }
 
     fn request(headers: &str, body: &str) -> Vec<u8> {

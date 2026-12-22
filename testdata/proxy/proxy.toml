@@ -1,5 +1,9 @@
 version = 1
 
+[limits]
+body_bytes = 49152
+calls_per_minute = 60
+
 [upstreams.github]
 base_url = "https://api.github.com"
 token_file = "/run/bot-guard/github-read-token"
@@ -7,6 +11,7 @@ accept = "application/vnd.github+json"
 
 [[tools]]
 name = "github_get_issue"
+description = "이슈 하나의 제목, 본문, 상태"
 upstream = "github"
 path = "/repos/{repo}/issues/{number}"
 

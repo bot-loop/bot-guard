@@ -1,10 +1,13 @@
 //! 읽기 전용 도구 프록시. 도구 이름과 인자를 설정에 적힌 GET 요청 하나로 바꿔 실행한다.
-//! 읽기 토큰은 이 프로세스만 읽는다. 계약은 `docs/design/tasks/bg-16.md`.
+//! 읽기 토큰은 이 프로세스만 읽는다. 계약은 `docs/design/tasks/bg-16.md`와
+//! `docs/design/v0.3-proxy.md`.
 
 mod allow;
 mod call;
 pub mod config;
 mod http;
+mod limit;
+mod record;
 mod token;
 
 use std::ffi::OsStr;
@@ -25,7 +28,7 @@ use signal_hook::iterator::Signals;
 use crate::sandbox::{self, Refusal};
 use call::{Proxy, Timeouts};
 use config::Config;
-use http::{Conn, Failure};
+use http::{Conn, Failure, Inbound};
 use token::Token;
 
 const MAX_CONNECTIONS: usize = 16;
@@ -185,7 +188,8 @@ fn accept<S: Conn + Send + 'static>(
             } else {
                 let deadline = Instant::now() + REQUEST_DEADLINE;
                 match http::read_request(&mut stream, host.as_deref(), deadline) {
-                    Ok(body) => proxy.call(&body),
+                    Ok(Inbound::Call(body)) => proxy.call(&body),
+                    Ok(Inbound::Tools) => proxy.tools(),
                     Err(failure) => failure.reply(),
                 }
             };

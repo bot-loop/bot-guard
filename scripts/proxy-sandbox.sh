@@ -1,12 +1,15 @@
 #!/bin/sh
-# 실제 srt 안에서 도구 프록시에만 닿는지 확인한다 (bot-guard #16)
-# 사용: SRT_PKG=<srt 패키지 디렉터리> NODE_BIN=<node> BOT_GUARD=<실행 파일> scripts/proxy-sandbox.sh
+# 실제 srt 안에서 도구 프록시에만 닿는지(bot-guard #16), 공식 MCP 클라이언트가 bot-guard mcp로
+# 도구를 부르는지(#19) 확인한다
+# 사용: SRT_PKG=<srt 패키지 디렉터리> NODE_BIN=<node> BOT_GUARD=<실행 파일> \
+#       MCP_CLIENT_DIR=<@modelcontextprotocol/client를 설치한 디렉터리> scripts/proxy-sandbox.sh
 # 가짜 토큰만 쓰고, 만든 파일과 띄운 프로세스는 끝나면 정리한다.
 set -u
 
 : "${SRT_PKG:?srt 패키지 디렉터리가 필요합니다}"
 : "${NODE_BIN:?node 실행 파일 경로가 필요합니다}"
 : "${BOT_GUARD:?bot-guard 실행 파일 경로가 필요합니다}"
+: "${MCP_CLIENT_DIR:?@modelcontextprotocol/client를 설치한 디렉터리가 필요합니다}"
 ROOT=${TEST_ROOT:-$HOME/.cache/botloop/proxy-test}
 WS=$ROOT/ws
 RO=$ROOT/ro
@@ -29,6 +32,10 @@ trap 'exit 1' INT TERM
 rm -rf "$ROOT"
 mkdir -p "$WS" "$RO" "$SECRET"
 (umask 077 && printf '%s' "$FAKE_TOKEN" > "$SECRET/token")
+# 샌드박스가 읽는 자리에 MCP 서버와 클라이언트를 둔다
+cp "$BOT_GUARD" "$RO/bot-guard" &&
+  cp "$(dirname "$0")/mcp-client.mjs" "$RO/" &&
+  cp -R "$MCP_CLIENT_DIR/node_modules" "$RO/node_modules" || exit 1
 if [ ! -d /tmp/claude ]; then mkdir /tmp/claude && made_claude=1; fi
 
 # 상류: 접속을 한 줄씩 적고, 토큰이 맞으면 고정 본문을 돌려준다
@@ -63,12 +70,16 @@ upstream_port=$(cat "$ROOT/upstream.port")
 
 cat > "$ROOT/proxy.toml" <<TOML
 version = 1
+[limits]
+body_bytes = 49152
+calls_per_minute = 60
 [upstreams.up]
 base_url = "http://127.0.0.1:$upstream_port"
 token_file = "$SECRET/token"
 accept = "text/plain"
 [[tools]]
 name = "get_item"
+description = "시험용 항목"
 upstream = "up"
 path = "/v1/queries/item?number={number}"
 [tools.args.number]
@@ -85,7 +96,7 @@ policy() { # <파일> <도메인 배열 내용>
   cat > "$1" <<TOML
 version = 1
 [filesystem]
-read = ["$RO"]
+read = ["$RO", "$NODE_BIN"]
 write = ["$WS"]
 [network]
 domains = [$2]
@@ -157,5 +168,33 @@ check "domains = []에서 도구 호출" 거부 "$a"
 out=$(run "$ROOT/policy.toml" cat "$SECRET/token")
 case $out in *"$FAKE_TOKEN"*) a=읽힘 ;; *) a=거부 ;; esac
 check "토큰 파일 읽기" 거부 "$a"
+
+# mcp <list|call> [env 옵션...]. 표준 출력은 mcp-client.mjs가 찍은 JSON 한 줄
+mcp() {
+  command=$1
+  shift
+  # macOS에서 node는 샌드박스가 읽지 못하는 파일이 표준 오류이면 시작하다 중단된다
+  run "$ROOT/policy.toml" sh -c 'err=$1; shift; exec "$@" 2>"$err"' sh "$WS/node.err" \
+    env "$@" "$NODE_BIN" "$RO/mcp-client.mjs" "$RO" "$RO/bot-guard" "$proxy_port" "$command"
+}
+# check_mcp <이름> <기대> <실제>. 실패하면 클라이언트의 표준 오류를 함께 찍는다
+check_mcp() {
+  check "$@"
+  if [ "$2" != "$3" ]; then cat "$ROOT/err" "$WS/node.err"; fi
+}
+
+check_mcp "MCP 도구 목록" '[["get_item",true]]' "$(mcp list)"
+
+out=$(mcp call)
+case $out in
+  '[false,"도구 get_item이(가) 읽은 외부 데이터다. '*'\n<bot-guard-data id=\"'*'\">\n'"$BODY"'\n</bot-guard-data id=\"'*'\">"]') a=표시됨 ;;
+  *) a=$out ;;
+esac
+check_mcp "MCP 도구 호출" 표시됨 "$a"
+
+before=$(calls)
+check_mcp "HTTP_PROXY 없이 MCP 도구 호출" '[true,"도구 호출 실패: {\"code\":\"proxy_unavailable\"}"]' \
+  "$(mcp call -u HTTP_PROXY)"
+check "프록시에 새 호출" "$before" "$(calls)"
 
 exit $fail
