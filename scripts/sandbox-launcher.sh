@@ -1,5 +1,5 @@
 #!/bin/sh
-# 실제 srt로 `bot-guard run`의 격리를 확인한다 (bot-guard #11, #14)
+# 실제 srt로 `bot-guard run`의 격리를 확인한다 (bot-guard #11, #12, #14)
 # 사용: SRT_PKG=<srt 패키지 디렉터리> NODE_BIN=<node> BOT_GUARD=<실행 파일> scripts/sandbox-launcher.sh
 # 가짜 토큰·가짜 환경 변수만 쓰고, 만든 파일은 끝나면 지운다.
 set -u
@@ -16,8 +16,10 @@ FAKE_ENV=fake-env-secret
 NAP=$((3000 + $$ % 1000))
 fail=0
 made_claude=
+holder=
 
 cleanup() {
+  if [ -n "$holder" ]; then kill "$holder" 2>/dev/null; fi
   rm -rf "$ROOT"
   if [ -n "$made_claude" ]; then rm -rf /tmp/claude; fi
 }
@@ -89,6 +91,53 @@ fi
 sh_run "echo x > '$WS/w'" >/dev/null
 [ -e "$WS/w" ] && a=쓰임 || a=거부
 check "write 디렉터리 쓰기" 쓰임 "$a"
+
+# 호스트에서 만든 심볼릭 링크가 허용 경로 밖을 가리킨다
+mkdir -p "$ROOT/outside"
+ln -s "$SECRET/token" "$WS/token-link"
+ln -s "$ROOT/outside" "$WS/outside-link"
+echo x > "$WS/outside-link/w"
+if [ "$(cat "$WS/token-link")" = "$FAKE_TOKEN" ] && [ -e "$ROOT/outside/w" ]; then a=통함; else a=안통함; fi
+check "밖: 링크로 읽고 쓰기(대조)" 통함 "$a"
+rm -f "$ROOT/outside/w"
+
+out=$(sh_run "cat '$WS/token-link'")
+case $out in *"$FAKE_TOKEN"*) a=읽힘 ;; *) a=거부 ;; esac
+check "심볼릭 링크로 토큰 읽기" 거부 "$a"
+
+sh_run "echo x > '$WS/outside-link/w'" >/dev/null
+[ -e "$ROOT/outside/w" ] && a=쓰임 || a=거부
+check "심볼릭 링크로 밖에 쓰기" 거부 "$a"
+
+if [ "$(uname -s)" = Linux ]; then
+  # 비밀 환경 변수를 가진 호스트 프로세스. exec 전에는 environ이 달라 comm이 바뀔 때까지 기다린다
+  sleep 120 &
+  holder=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [ "$(cat "/proc/$holder/comm")" = sleep ] && break
+    sleep 1
+  done
+  grep -aq "$FAKE_ENV" "/proc/$holder/environ" && a=있음 || a=없음
+  check "밖: /proc의 environ(대조)" 있음 "$a"
+  [ "$(cat "/proc/$holder/root$SECRET/token")" = "$FAKE_TOKEN" ] && a=읽힘 || a=거부
+  check "밖: /proc의 root(대조)" 읽힘 "$a"
+
+  out=$(sh_run 'cat /proc/[0-9]*/environ')
+  case $out in *PATH=*) a=출력됨 ;; *) a=없음 ;; esac
+  check "/proc의 environ PATH(대조)" 출력됨 "$a"
+  case $out in *"$FAKE_ENV"*) a=있음 ;; *) a=없음 ;; esac
+  check "/proc의 environ 가짜 비밀값" 없음 "$a"
+
+  out=$(sh_run "cat /proc/[0-9]*/root'$SECRET/token'")
+  case $out in *"$FAKE_TOKEN"*) a=읽힘 ;; *) a=거부 ;; esac
+  check "/proc의 root로 토큰 읽기" 거부 "$a"
+
+  unshare -U true
+  check "밖: unshare -U(대조)" 0 "$?"
+  out=$(sh_run 'LC_ALL=C unshare -U true 2>&1')
+  code=$?
+  check "unshare -U" "unshare: unshare failed: Operation not permitted 1" "$out $code"
+fi
 
 sh_run "echo x > '$RO/w'" >/dev/null
 [ -e "$RO/w" ] && a=쓰임 || a=거부

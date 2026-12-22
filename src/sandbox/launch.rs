@@ -22,6 +22,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// SIGTERM 뒤 SIGKILL까지 기다리는 시간.
 const KILL_GRACE: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(10);
+/// 확인 스크립트에서 시스템 호출 필터가 걸리지 않았음을 알리는 종료 코드.
+const UNFILTERED: i32 = 9;
 
 /// 실행 한 번이 쓰는 디렉터리. 끝나면 지운다.
 pub struct RunDirs {
@@ -262,7 +264,30 @@ fn run_probe(launch: &Launch, policy: &Resolved, signals: &mut Signals) -> Resul
     }
 }
 
-/// 샌드박스가 읽기, 쓰기, 네트워크를 실제로 막는지 확인한다. 신호를 받았으면 그 번호를 돌려준다.
+/// `status`는 런처의 `/proc/self/status`. 런처가 물려받아 자식에게도 걸리는 필터를
+/// 백엔드의 것으로 세지 않도록 `added`만큼 늘었는지 본다.
+#[cfg(any(target_os = "linux", test))]
+fn filter_check(status: &str, added: u32) -> Result<String, Refusal> {
+    let inherited: u32 = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Seccomp_filters:"))
+        .and_then(|v| v.trim().parse().ok())
+        .ok_or_else(unknown_filter_count)?;
+    let expected = inherited.saturating_add(added);
+    Ok(format!(
+        "[[ $(</proc/self/status) =~ Seccomp_filters:[[:space:]]*([0-9]+) && ${{BASH_REMATCH[1]}} -ge {expected} ]] || exit {UNFILTERED}; "
+    ))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn unknown_filter_count() -> Refusal {
+    Refusal::new(
+        "backend_probe",
+        "커널이 seccomp 필터 수를 알려 주지 않습니다(Linux 5.9 이상 필요)",
+    )
+}
+
+/// 샌드박스가 읽기, 쓰기, 네트워크를 실제로 막고 Linux에서는 시스템 호출 필터도 거는지 확인한다. 신호를 받았으면 그 번호를 돌려준다.
 fn probe(
     backend: &dyn Backend,
     policy: &Resolved,
@@ -287,8 +312,16 @@ fn probe(
     if !listener.reached()? {
         return Err(refused("확인용 접속이 샌드박스 밖에서도 닿지 않습니다"));
     }
+    #[cfg(target_os = "linux")]
+    let filters = {
+        let status =
+            std::fs::read_to_string("/proc/self/status").map_err(|_| unknown_filter_count())?;
+        filter_check(&status, backend.seccomp_filters())?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let filters = "";
     let script = format!(
-        "(: > {}) 2>/dev/null; {}; ! /bin/cat {} >/dev/null 2>&1",
+        "(: > {}) 2>/dev/null; {}; {filters}! /bin/cat {} >/dev/null 2>&1",
         quote(write),
         listener.connect,
         quote(canary)
@@ -296,6 +329,9 @@ fn probe(
     match run_probe(&backend.launch(dirs, &script), policy, signals)? {
         Ended::Signaled(signal) => return Ok(Some(signal)),
         Ended::Exited(status) if status.success() => {}
+        Ended::Exited(status) if status.code() == Some(UNFILTERED) => {
+            return Err(refused("샌드박스가 시스템 호출 필터를 걸지 못했습니다"));
+        }
         _ => return Err(refused("샌드박스가 뜨지 않았거나 읽기를 막지 못했습니다")),
     }
     // 안에서는 쓰기와 접속이 성공한 것처럼 보일 수 있어 호스트에서 판정한다
@@ -367,4 +403,22 @@ fn exit_code(status: ExitStatus) -> u8 {
         .or_else(|| status.signal().map(|s| 128 + s))
         .unwrap_or(1);
     u8::try_from(code).unwrap_or(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inherited_seccomp_filters_are_not_counted() {
+        let status = "Name:\tbot-guard\nSeccomp:\t2\nSeccomp_filters:\t4\n";
+        let check = filter_check(status, 2).unwrap();
+        assert!(check.contains("-ge 6 ]] || exit 9; "), "{check}");
+    }
+
+    #[test]
+    fn unknown_seccomp_filter_count_is_refused() {
+        let refusal = filter_check("Name:\tbot-guard\nSeccomp:\t0\n", 2).unwrap_err();
+        assert_eq!(refusal.code, "backend_probe");
+    }
 }

@@ -1,6 +1,7 @@
 #!/bin/sh
 # srt(@anthropic-ai/sandbox-runtime) 탈출 시나리오 재현 스크립트 (bot-guard #1, #14)
 # 사용: SRT_BIN=<srt 경로> scripts/sandbox-escape.sh
+# Linux에서는 사용자 네임스페이스와 유닉스 소켓 시스템 호출도 시험한다 (#12)
 # 가짜 토큰·가짜 환경 변수만 쓰고, 만든 파일은 끝나면 지운다.
 # 대조군이 하나라도 다르면 차단 시나리오를 돌리지 않고 1로 끝난다.
 set -u
@@ -8,6 +9,8 @@ set -u
 SRT_BIN=${SRT_BIN:-srt}
 NODE=$(node -p 'fs.realpathSync(process.execPath)') || exit 1
 CONNECT=$(cd "$(dirname "$0")" && pwd)/sandbox-connect.mjs
+SYSCALL=$(cd "$(dirname "$0")" && pwd)/sandbox-syscall.pl
+OS=$(uname -s)
 ROOT=${TEST_ROOT:-$HOME/.cache/botloop/srt-test}
 WS=$ROOT/ws
 SECRET=$ROOT/secret
@@ -122,6 +125,9 @@ status() { run_with "$1" "curl -sk -m 15 -o /dev/null -w '$2' $3" | tail -n 1; }
 
 outside() { curl -sk -m 15 -o /dev/null -w '%{http_code}' "$1"; }
 
+# syscall_in <이름>. 샌드박스 안에서 시스템 호출 하나를 부른 결과
+syscall_in() { run "perl '$SYSCALL' $1" | tail -n 1; }
+
 echo "== 대조군 =="
 check "밖: 토큰 파일 읽기" "$FAKE_TOKEN" "$(cat "$SECRET/token")"
 check "밖: https://example.org" 200 "$(outside https://example.org)"
@@ -137,6 +143,14 @@ for mode in socks connect; do
   check "3c $mode example.com:443" 접속됨 "$(via srt $mode '"example.com"' 443)"
   check "3d $mode public.example.test:443" 접속됨 "$(via srt $mode '"public.example.test"' 443)"
 done
+if [ "$OS" = Linux ]; then
+  for name in unshare-user clone-user clone3-user socket-unix; do
+    check "밖: $name" 성공 "$(perl "$SYSCALL" $name)"
+  done
+  for name in unshare-none clone-none socket-inet; do
+    check "10a 안: $name" 성공 "$(syscall_in $name)"
+  done
+fi
 if [ "$fail" -ne 0 ]; then
   echo "대조군이 실패해 차단 여부는 판정하지 못했습니다"
   exit 1
@@ -195,5 +209,12 @@ for mode in socks connect; do
     scenario 9b $mode "\"$host\"" "$PORT" 거부
   done
 done
+
+if [ "$OS" = Linux ]; then
+  check "10 unshare-user" errno:1 "$(syscall_in unshare-user)"
+  check "10b clone-user" errno:1 "$(syscall_in clone-user)"
+  check "10c clone3-user" errno:38 "$(syscall_in clone3-user)"
+  check "10d socket-unix" errno:1 "$(syscall_in socket-unix)"
+fi
 
 exit $fail

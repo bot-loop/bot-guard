@@ -51,6 +51,8 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 | `scripts/sandbox-escape.sh` | srt를 직접 부르는 탈출 시험 | 있음 |
 | `scripts/sandbox-connect.mjs` | 프록시에 호스트 바이트를 그대로 보내는 시험용 클라이언트 | 있음 |
 | `scripts/sandbox-launcher.sh` | 실제 srt로 런처의 격리 확인 | 있음 |
+| `scripts/sandbox-refused.sh` | 샌드박스를 띄울 수 없는 상태에서 런처가 거부하는지 확인 | 있음 |
+| `scripts/sandbox-syscall.pl` | 시스템 호출을 번호로 부르는 탈출 시험용 프로그램 | 있음 |
 | `src/proxy/` | 읽기 전용 도구 프록시와 MCP 노출 | 계획 |
 | `guard.toml.example` | 동작 허용 목록 예시 | 계획 |
 | `docs/decisions/` | 샌드박스 방식 결정 등 | 계획 |
@@ -85,9 +87,34 @@ bot-guard run --policy <파일> -- <명령> [인자...]
 - Linux에서 3번 이상 파일 디스크립터가 상속되면 거부한다. 부르는 쪽이 닫고 띄운다(GitHub Actions 러너는 물려준다)
 - macOS에서 srt는 시스템 신뢰 서비스를 막는다. 루트가 `/etc/ssl/cert.pem`에 없는 서버는 샌드박스 안에서 인증서 검증에 실패한다(GitHub macOS 26.7 러너의 `example.com`에서 확인, 읽기 경로를 더해도 같음)
 - 표준 입력은 파이프나 `/dev/null`로 준다. 명령이 새 프로세스 그룹에서 돌아 터미널 입력을 받지 못한다
-- 명령을 띄우기 전에 읽기, 쓰기, 루프백 접속이 막히는지 확인한다. 허용 목록이 비어도 같다
+- 명령을 띄우기 전에 읽기, 쓰기, 루프백 접속이 막히는지 확인한다. 허용 목록이 비어도 같다. Linux에서는 srt가 거는 seccomp 필터 2개가 늘었는지도 본다
+- 루트로 부르면 `root_user`로 거부한다
 - `network.domains`에 `github.com`, `githubusercontent.com`과 그 하위 도메인을 적으면 `policy_domain`으로 거부한다. GitHub 조회는 도구 프록시를 거친다(프록시는 아직 없음)
 - 계약 전체(값 규칙, 호스트 검사, 거부 코드)는 설계 문서 [bg-11](docs/design/tasks/bg-11.md), [bg-14](docs/design/tasks/bg-14.md)
+
+운영 Linux 호스트의 전제.
+
+| 전제 | 갖추지 못했을 때 |
+|---|---|
+| 루트가 아닌 전용 사용자 | `root_user` |
+| Linux 5.9 이상, `CONFIG_SECCOMP_FILTER` | `backend_probe` |
+| 권한 있는 비특권 사용자 네임스페이스. Ubuntu 24.04 이상은 AppArmor가 기본으로 막음 | `backend_probe` |
+| x86_64 또는 aarch64. srt가 필터 도구를 이 둘만 배포 | `backend_probe` |
+
+- 확인 방법: 그 사용자로 `bot-guard run --policy <파일> -- /bin/true`가 0으로 끝나는지 본다
+- AppArmor를 여는 방법과 적용 여부는 #2에서 사람이 정한다. 고를 수 있는 것은 둘이다([Ubuntu 24.04 릴리스 노트](https://documentation.ubuntu.com/release-notes/24.04/))
+  - `kernel.apparmor_restrict_unprivileged_userns=0`. 호스트의 모든 프로그램에 열린다. 릴리스 노트는 사용자 네임스페이스를 쓰는 커널 취약점 공격을 막지 못하게 된다고 적는다
+  - `/usr/bin/bwrap`에만 `userns`를 주는 프로필. 호스트의 모든 사용자가 `bwrap`으로 사용자 네임스페이스를 만들 수 있게 된다. 설계 시험에서 Ubuntu 24.04 가상 머신은 제한을 켠 채로 `scripts/sandbox-launcher.sh`를 통과했다
+
+    ```text
+    abi <abi/4.0>,
+    include <tunables/global>
+    profile bot-guard-bwrap /usr/bin/bwrap flags=(unconfined) {
+      userns,
+    }
+    ```
+
+- Ubuntu 26.04는 `bwrap-userns-restrict` 프로필이 이미 있다. 러너에서 이 프로필을 다시 올리고 제한을 켜면 `backend_probe`로 거부된다. 위 프로필과 함께 두었을 때의 동작은 확인하지 못했다
 
 런처의 표준 오류 줄은 모두 `bot-guard: `로 시작한다.
 
@@ -250,7 +277,8 @@ cargo test --all-targets --locked
 - Linux 결과는 CI에서 확인한다
 - 샌드박스 후보 srt 0.0.84의 탈출 시나리오를 macOS와 ubuntu-latest 러너에서 돌렸다(`docs/sandbox-decision.md`)
 - `scripts/sandbox-launcher.sh`를 macOS arm64와 Ubuntu 24.04 arm64 가상 머신에서 돌렸다. x86_64 Linux는 CI에서 확인한다. 실제 운영 호스트와 다른 배포판은 확인하지 못했다
-- Ubuntu의 AppArmor 사용자 네임스페이스 제한이 켜져 있으면 `backend_probe`로 거부한다. 운영 호스트의 조건은 #12에서 정한다
+- Ubuntu의 AppArmor 사용자 네임스페이스 제한이 켜져 있으면 `backend_probe`로 거부한다. 운영 호스트의 전제는 「샌드박스 런처」에 적었고 호스트 설정은 #2에서 정한다
+- `io_uring`, `setns`, 마운트 호출과 커널 취약점을 쓰는 탈출은 시험하지 않았다. 컨테이너 안에서의 실행도 확인하지 못했다
 - macOS에서는 샌드박스 안 명령이 같은 사용자 프로세스의 환경 변수 값을 읽는다. 런처는 경고만 하고 막지 못한다(#13). 변경 토큰을 환경 변수로 가진 프로세스와 에이전트를 같은 사용자로 돌리지 않는다
 - UDP·ICMP 접속, DNS 질의를 통한 유출, 허용 도메인 안의 유출(도메인 프런팅)은 막는지 확인하지 않았다
 - `cargo test`는 가짜 srt를 쓴다. 통과해도 격리를 확인한 것이 아니다

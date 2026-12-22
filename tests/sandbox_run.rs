@@ -244,6 +244,17 @@ fn unenforced_sandbox_is_refused() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn missing_seccomp_filter_is_refused() {
+    let s = Sandbox::new("unfiltered");
+    std::fs::write(s.path("pkg/unfiltered"), "").unwrap();
+    let output = s.run(&["true"]);
+    s.assert_refused(&output, "backend_probe", 1);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("시스템 호출 필터"), "{stderr}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn inherited_fd_is_refused() {
     let s = Sandbox::new("fd");
     let output = s

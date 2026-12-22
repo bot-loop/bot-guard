@@ -15,6 +15,9 @@ pub const MAX_VERSION: [u64; 3] = [0, 0, 84];
 
 const PACKAGE_NAME: &str = "@anthropic-ai/sandbox-runtime";
 
+/// srt가 Linux에서 명령에 거는 필터(유닉스 소켓용, 네임스페이스용). srt 버전을 올릴 때 다시 확인한다.
+const SECCOMP_FILTERS: u32 = 2;
+
 /// 루프백, 링크 로컬, 메타데이터 주소는 srt가 기본으로 막는다.
 const DENIED_ADDRESSES: &[&str] = &[
     "10.0.0.0/8",
@@ -124,6 +127,10 @@ impl Srt {
 }
 
 impl Backend for Srt {
+    fn seccomp_filters(&self) -> u32 {
+        SECCOMP_FILTERS
+    }
+
     fn check(&self) -> Result<(), Refusal> {
         let missing = |why: String| Refusal::new("backend_missing", why);
         let bytes = std::fs::read(self.package_dir.join("package.json"))

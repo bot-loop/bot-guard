@@ -6,6 +6,8 @@ on:
       - .github/workflows/sandbox-escape.yml
       - scripts/sandbox-launcher.sh
       - scripts/sandbox-connect.mjs
+      - scripts/sandbox-refused.sh
+      - scripts/sandbox-syscall.pl
       - src/sandbox/**
       - src/main.rs
       - Cargo.lock
@@ -61,6 +63,27 @@ jobs:
               if [ "$n" -gt 2 ] && [ "$n" -ne 255 ]; then eval "exec $n>&-"; fi
             done
           fi
-          SRT_PKG="$HOME/.cache/botloop/srt/node_modules/@anthropic-ai/sandbox-runtime" \
-            NODE_BIN="$(node -p 'fs.realpathSync(process.execPath)')" \
-            BOT_GUARD="$PWD/target/debug/bot-guard" scripts/sandbox-launcher.sh
+          export SRT_PKG="$HOME/.cache/botloop/srt/node_modules/@anthropic-ai/sandbox-runtime"
+          export NODE_BIN="$(node -p 'fs.realpathSync(process.execPath)')"
+          export BOT_GUARD="$PWD/target/debug/bot-guard"
+          scripts/sandbox-launcher.sh
+
+          # 샌드박스를 띄울 수 없는 상태에서 거부하는지 본다. 호스트 설정 변경은 일회용 러너에서만 한다
+          [ "$RUNNER_OS" = Linux ] || exit 0
+          not_started="backend_probe: 샌드박스가 뜨지"
+          scripts/sandbox-refused.sh "대조" 실행
+          limit=$(sysctl -n user.max_user_namespaces)
+          sudo sysctl -w user.max_user_namespaces=0
+          scripts/sandbox-refused.sh "사용자 네임스페이스 0개" "$not_started"
+          sudo sysctl -w "user.max_user_namespaces=$limit"
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
+          scripts/sandbox-refused.sh "AppArmor 제한" "$not_started"
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bare=$HOME/.cache/botloop/srt-bare
+          cp -R "$HOME/.cache/botloop/srt" "$bare"
+          rm -r "$bare/node_modules/@anthropic-ai/sandbox-runtime/vendor/seccomp"
+          SRT_PKG=$bare/node_modules/@anthropic-ai/sandbox-runtime \
+            scripts/sandbox-refused.sh "필터 도구 없음" "backend_probe: 샌드박스가 시스템 호출 필터"
+          sudo env HOME="$HOME" SRT_PKG="$SRT_PKG" NODE_BIN="$NODE_BIN" BOT_GUARD="$BOT_GUARD" \
+            TEST_ROOT="$HOME/.cache/botloop/refused-root" scripts/sandbox-refused.sh "루트" root_user
+          scripts/sandbox-refused.sh "되돌린 뒤 대조" 실행

@@ -88,10 +88,21 @@ pub trait Backend {
     fn settings(&self, policy: &Resolved, dirs: &RunDirs) -> Result<Vec<u8>, Refusal>;
     /// `script`는 bash 문법의 명령 문자열.
     fn launch(&self, dirs: &RunDirs, script: &str) -> Launch;
+    /// Linux에서 백엔드가 명령에 더하는 seccomp 필터 수. 사전 확인이 이만큼 늘었는지 본다.
+    fn seccomp_filters(&self) -> u32;
+}
+
+/// 루트의 명령은 샌드박스 안에서도 `/etc/shadow` 같은 루트 전용 파일을 읽는다.
+fn refuse_root() -> Result<(), Refusal> {
+    if rustix::process::geteuid().is_root() {
+        return Err(Refusal::new("root_user", "루트로 실행할 수 없습니다"));
+    }
+    Ok(())
 }
 
 /// 성공하면 종료 코드. Err이면 명령을 띄우지 않았다.
 pub fn run(policy_file: &Path, command: &[String]) -> Result<u8, Refusal> {
+    refuse_root()?;
     launch::refuse_inherited_fds()?;
     let policy = Policy::parse(&policy::read_file(policy_file)?)?;
     let launcher = std::env::current_exe()
