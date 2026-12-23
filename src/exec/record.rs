@@ -32,10 +32,10 @@ impl std::fmt::Display for RecordError {
 impl std::error::Error for RecordError {}
 
 impl Record {
-    /// 줄바꿈 없는 JSON. `leaked`가 참이면 내용 대신 오류를 돌려준다.
+    /// 줄바꿈 없는 JSON. `leaked`가 줄이나 이스케이프하기 전 값에서 참이면 내용 대신 오류를 돌려준다.
     pub fn line(&self, leaked: &dyn Fn(&[u8]) -> bool) -> Result<String, RecordError> {
         let line = self.0.to_string();
-        if leaked(line.as_bytes()) {
+        if leaked(line.as_bytes()) || any_text(&self.0, leaked) {
             return Err(RecordError::Secret);
         }
         Ok(line)
@@ -114,6 +114,20 @@ impl Record {
         attrs.insert("bot.trigger", "schedule".to_owned());
         attrs.insert("bot.category", "cleanup".to_owned());
         Record(run(&attrs, start, end.max(start)))
+    }
+}
+
+/// 따옴표, 역슬래시, 제어 문자는 직렬화하면 모양이 바뀌므로 원래 글자로 검사한다.
+/// `bot.proposed_action`처럼 글자가 다시 JSON이면 그 안의 값도 푼다.
+fn any_text(value: &Value, leaked: &dyn Fn(&[u8]) -> bool) -> bool {
+    match value {
+        Value::String(text) => {
+            leaked(text.as_bytes())
+                || serde_json::from_str(text).is_ok_and(|inner| any_text(&inner, leaked))
+        }
+        Value::Array(items) => items.iter().any(|item| any_text(item, leaked)),
+        Value::Object(fields) => fields.values().any(|field| any_text(field, leaked)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
 }
 
@@ -285,6 +299,69 @@ mod tests {
             assert_eq!(record.line(&leaked), Err(RecordError::Secret), "{field}");
         }
         assert!(executed(done(), approval()).line(&leaked).is_ok());
+    }
+
+    fn finds(secret: &str) -> impl Fn(&[u8]) -> bool {
+        move |bytes| bytes.windows(secret.len()).any(|w| w == secret.as_bytes())
+    }
+
+    /// 이스케이프하면 모양이 바뀌는 비밀값. `reason`과 `target`은 `bot.proposed_action` 안에서 두 번 이스케이프된다.
+    #[test]
+    fn secret_changed_by_escaping_is_withheld() {
+        let done = || row(State::Succeeded, "readback_ok");
+        for secret in [
+            r#"FAKE"SECRET"#,
+            r"FAKE\SECRET",
+            "FAKE\nSECRET",
+            "\"\\\u{1}",
+        ] {
+            let mut in_attr = done();
+            in_attr.external_ref = format!("ref {secret}");
+            let mut in_reason = approval();
+            in_reason.reason = format!("값은 {secret} 이다");
+            let mut in_target = approval();
+            in_target.target = secret.to_owned();
+            let refusal = Refusal::NotAllowed("action_not_listed".into());
+            let cases = [
+                (
+                    "external_ref",
+                    Record::executed(&in_attr, Some(&approval()), 0).unwrap(),
+                ),
+                (
+                    "reason",
+                    Record::executed(&done(), Some(&in_reason), 0).unwrap(),
+                ),
+                (
+                    "refused target",
+                    Record::refused(&refusal, Ok(&in_target), 1),
+                ),
+                // 지금 단계의 값은 모두 고정이라 생성자로는 비밀값을 넣을 수 없다
+                (
+                    "steps",
+                    Record(json!({"steps": [{"attrs": {"bot.tool.name": secret}}]})),
+                ),
+            ];
+            for (field, record) in cases {
+                let line = record.line(&|_| false).unwrap();
+                // 줄의 바이트만 보면 놓치는 비밀값이어야 아래 거부가 값을 검사한 증거가 된다
+                assert!(!finds(secret)(line.as_bytes()), "{field}: {secret:?}");
+                assert_eq!(
+                    record.line(&finds(secret)),
+                    Err(RecordError::Secret),
+                    "{field}: {secret:?}"
+                );
+            }
+            let clean = Record::executed(&done(), Some(&approval()), 0).unwrap();
+            assert!(clean.line(&finds(secret)).is_ok(), "{secret:?}");
+        }
+    }
+
+    /// 값 하나에 들지 않고 줄의 구조에 걸친 바이트도 찾는다.
+    #[test]
+    fn whole_line_is_checked() {
+        let record = Record::cleanup("edge-1", true, 0, 1);
+        let across = r#""bot.trigger":"schedule""#;
+        assert_eq!(record.line(&finds(across)), Err(RecordError::Secret));
     }
 
     #[test]

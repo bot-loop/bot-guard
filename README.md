@@ -726,7 +726,7 @@ bot-guard exec cleanup --config <guard.toml>
 | 만료된 차단 정리(`Record::cleanup`) | `success`, `failure` | `bot.category`는 `cleanup` | 없음. `bot.trigger`는 `schedule`, `bot.task_key`는 `cleanup:<게이트웨이>` |
 
 - 저장소의 행에서 다시 만들 수 있어 내보내기에 실패해도 실행 결과는 그대로다. `started` 행은 기록이 없다
-- 핸들러와 사람이 적은 글(`detail`)은 넣지 않는다. `Record::line`은 부르는 쪽이 준 유출 검사에 걸리면 내용 대신 오류를 돌려준다
+- 핸들러와 사람이 적은 글(`detail`)은 넣지 않는다. `Record::line`은 부르는 쪽이 준 유출 검사에 걸리면 내용 대신 오류를 돌려준다. 직렬화한 줄과 이스케이프하기 전 값을 모두 검사한다
 - 저장한 봉투를 검증하지 못하면(키 폐기) 행에 있는 값만 넣는다
 - 스키마 밖 속성은 `bot.external_ref` 하나다
 - 스키마의 속성 이름은 `testdata/bot-record/commit.txt`의 커밋에서 `sh scripts/pins.sh`로 만든 `span-keys.json`에 있고 테스트가 이 파일과 견준다. 커밋을 올릴 때 다시 만든다
