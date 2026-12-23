@@ -1,4 +1,4 @@
-//! `bot-guard exec` 바이너리 테스트. GitHub는 127.0.0.1의 mock 서버다.
+//! `bot-guard exec` 바이너리 테스트. GitHub와 Alertmanager는 127.0.0.1의 mock 서버다.
 
 mod common;
 mod exec_support;
@@ -15,12 +15,14 @@ use bot_guard::exec::create_store;
 use exec_support::{declared, nonce, sealed};
 use jiff::Timestamp;
 use serde_json::{Value, json};
-use wiremock::matchers::any;
+use wiremock::matchers::{any, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const BIN: &str = env!("CARGO_BIN_EXE_bot-guard");
 const TOKEN: &str = "ghs_FAKETOKENFAKETOKEN123";
 const NEW_TOKEN: &str = "ghs_ROTATEDROTATED456";
+const ALERT_TOKEN: &str = "am_FAKEALERTTOKEN789";
+const NEW_ALERT_TOKEN: &str = "am_ROTATEDALERT012";
 const REPO: &str = "example-org/example-repo";
 /// 허용한 저장소가 둘인 시험에서만 쓴다.
 const SECOND_REPO: &str = "example-org/second";
@@ -63,8 +65,35 @@ fn answer(github: &Mutex<GitHub>, request: &Request) -> ResponseTemplate {
     ResponseTemplate::new(github.post).set_body_json(issue)
 }
 
+/// 음소거를 받아 목록으로 돌려주는 가짜 Alertmanager.
+#[derive(Default)]
+struct Alertmanager {
+    silences: Vec<Value>,
+    /// 만들기 요청을 받으면 부른다.
+    on_post: Option<Hook>,
+}
+
+fn answer_silences(alerts: &Mutex<Alertmanager>, request: &Request) -> ResponseTemplate {
+    let mut alerts = alerts.lock().unwrap();
+    if request.method.as_str() == "GET" {
+        return ResponseTemplate::new(200).set_body_json(&alerts.silences);
+    }
+    let bearer = format!("Bearer {ALERT_TOKEN}");
+    assert_eq!(request.headers["authorization"], bearer.as_str());
+    if let Some(hook) = &alerts.on_post {
+        hook();
+    }
+    let mut silence: Value = request.body_json().unwrap();
+    let id = "0f5e8a1c-1b2d-4c3e-9f40-a1b2c3d4e5f6";
+    silence["id"] = id.into();
+    silence["status"] = json!({ "state": "active" });
+    alerts.silences.push(silence);
+    ResponseTemplate::new(200).set_body_json(json!({ "silenceID": id }))
+}
+
 struct Setup {
     github: Arc<Mutex<GitHub>>,
+    alerts: Arc<Mutex<Alertmanager>>,
     server: MockServer,
     _runtime: tokio::runtime::Runtime,
     dir: PathBuf,
@@ -86,6 +115,12 @@ impl Setup {
             on_post: None,
             authorized: 0,
         }));
+        let alerts = Arc::new(Mutex::new(Alertmanager::default()));
+        let state = alerts.clone();
+        let respond = move |request: &Request| answer_silences(&state, request);
+        // 먼저 등록한 쪽이 먼저 맞는다
+        let silences = Mock::given(path("/api/v2/silences")).respond_with(respond);
+        runtime.block_on(server.register(silences));
         let state = github.clone();
         let respond = move |request: &Request| answer(&state, request);
         runtime.block_on(server.register(Mock::given(any()).respond_with(respond)));
@@ -94,11 +129,13 @@ impl Setup {
         std::fs::create_dir(&dir).unwrap();
         let setup = Setup {
             github,
+            alerts,
             server,
             _runtime: runtime,
             dir,
         };
         write_token(&setup.path("token"), TOKEN);
+        write_token(&setup.path("alert-token"), ALERT_TOKEN);
         std::fs::write(setup.path("guard.toml"), setup.config()).unwrap();
         std::fs::write(setup.path("body.md"), BODY).unwrap();
         std::fs::write(setup.path("envelope.json"), envelope('a', "test")).unwrap();
@@ -110,12 +147,26 @@ impl Setup {
         self.dir.join(name)
     }
 
+    fn text(&self, name: &str) -> String {
+        self.path(name).to_str().unwrap().to_owned()
+    }
+
     fn config(&self) -> String {
         let example = include_str!("../guard.toml.example");
-        let token = self.path("token");
-        example
-            .replace("https://api.github.com", &self.server.uri())
-            .replace("/run/bot-guard/github-write-token", token.to_str().unwrap())
+        let mut config = example.to_owned();
+        for (from, to) in [
+            ("https://api.github.com", self.server.uri()),
+            ("https://alerts.example.com", self.server.uri()),
+            ("/run/bot-guard/github-write-token", self.text("token")),
+            (
+                "/run/bot-guard/alertmanager-token",
+                self.text("alert-token"),
+            ),
+        ] {
+            assert!(config.contains(from), "{from}");
+            config = config.replace(from, &to);
+        }
+        config
     }
 
     fn github(&self, change: impl FnOnce(&mut GitHub)) {
@@ -163,6 +214,7 @@ impl Drop for Setup {
 
 const RUN: &str =
     "run --config guard.toml --store exec.db --envelope envelope.json --attachment body.md=body.md";
+const RUN_MUTE: &str = "run --config guard.toml --store exec.db --envelope envelope.json";
 const RECONCILE: &str = "reconcile --config guard.toml --store exec.db";
 
 fn now() -> i64 {
@@ -179,20 +231,42 @@ fn envelope(id: char, reason: &str) -> Vec<u8> {
 }
 
 fn envelope_for(repo: &str, id: char, reason: &str) -> Vec<u8> {
-    let defs = ActionTypes::pinned().unwrap().card_defs().unwrap();
-    let approved_at = now() - 10;
-    let payload = json!({
-        "proposal_id": format!("prop-{id}"), "action": "create_issue", "target": repo,
-        "reason": reason, "bound_sha": "", "approvers": ["alice"],
-        "approved_at": approved_at, "expires_at": approved_at + 1800, "nonce": nonce(id),
-        "traceparent": "", "action_type_version": "6aa4853a8d67f1db",
+    let action = json!({
+        "action": "create_issue", "target": repo, "action_type_version": "6aa4853a8d67f1db",
         "params": {
             "tracker": "github", "container": repo, "title": "응답 지연 증가",
             "body": "body.md", "dedupe_key": "k", "evidence": "alert:1",
         },
         "attachments": declared(&[("body.md", BODY.as_bytes())]),
-        "card_template": 1,
     });
+    approved(id, reason, action)
+}
+
+fn mute_envelope(id: char, reason: &str) -> Vec<u8> {
+    let action = json!({
+        "action": "mute_alert", "target": "alert:1", "action_type_version": "41ebe215fcd35f36",
+        "params": {
+            "alert": "alert:1", "matchers": ["alertname=HighLatency"],
+            "duration": 7200, "reason": "배포 중 지연 알림",
+        },
+        "attachments": [],
+    });
+    approved(id, reason, action)
+}
+
+/// `action`에 나머지 필드를 채워 서명한 봉투.
+fn approved(id: char, reason: &str, action: Value) -> Vec<u8> {
+    let defs = ActionTypes::pinned().unwrap().card_defs().unwrap();
+    let approved_at = now() - 10;
+    let mut payload = json!({
+        "proposal_id": format!("prop-{id}"), "reason": reason, "bound_sha": "",
+        "approvers": ["alice"], "approved_at": approved_at, "expires_at": approved_at + 1800,
+        "nonce": nonce(id), "traceparent": "", "card_template": 1,
+    });
+    let Value::Object(action) = action else {
+        unreachable!()
+    };
+    payload.as_object_mut().unwrap().extend(action);
     sealed(&defs, payload)
 }
 
@@ -439,6 +513,43 @@ fn output_with_token_is_withheld() {
     }
 }
 
+#[test]
+fn output_with_alertmanager_token_is_withheld() {
+    for (name, secret) in [("old", ALERT_TOKEN), ("new", NEW_ALERT_TOKEN)] {
+        let setup = Setup::new(&format!("alert-token-{name}"));
+        let file = setup.path("alert-token");
+        let rotate = move || write_token(&file, NEW_ALERT_TOKEN);
+        setup.alerts.lock().unwrap().on_post = Some(Box::new(rotate));
+        let reason = format!("값은 {secret} 이다");
+        std::fs::write(setup.path("envelope.json"), mute_envelope('a', &reason)).unwrap();
+        let output = setup.exec(RUN_MUTE);
+        assert_eq!(code(&output), 4, "{output:?}");
+        assert_eq!(output.stdout, b"");
+        assert!(stderr(&output).contains("state=succeeded"));
+        assert!(!stderr(&output).contains(secret));
+    }
+}
+
+/// 시작할 때 거부하므로 승인이 남아 토큰 파일을 고친 뒤 같은 봉투로 실행된다.
+#[test]
+fn missing_alertmanager_token_keeps_approval() {
+    let setup = Setup::new("alert-token-missing");
+    std::fs::write(setup.path("envelope.json"), mute_envelope('a', "test")).unwrap();
+    std::fs::remove_file(setup.path("alert-token")).unwrap();
+    for line in [RUN_MUTE, RECONCILE] {
+        let output = setup.exec(line);
+        assert_eq!(refused(&output), "token_unavailable", "{line}");
+        assert_eq!(output.stdout, b"");
+    }
+    assert_eq!(setup.requests(), 0);
+
+    write_token(&setup.path("alert-token"), ALERT_TOKEN);
+    let output = setup.exec(RUN_MUTE);
+    assert_eq!(code(&output), 0, "{output:?}");
+    assert_eq!(records(&output)[0]["bot.execution_status"], "success");
+    assert_eq!(setup.alerts.lock().unwrap().silences.len(), 1);
+}
+
 /// 토큰을 다시 읽지 못하면 유출 검사를 할 수 없으므로 쓰지 않는다.
 #[test]
 fn record_is_withheld_without_token_file() {
@@ -456,12 +567,14 @@ fn record_is_withheld_without_token_file() {
 #[test]
 fn refusal_text_omits_token() {
     let setup = Setup::new("refusal-token");
-    let text = format!(r#"{{"v":2,"key_id":"{TOKEN}","payload":"","sig":""}}"#);
-    std::fs::write(setup.path("envelope.json"), text).unwrap();
-    let output = setup.exec(RUN);
-    assert_eq!(refused(&output), "unknown_key");
-    assert!(!stderr(&output).contains(TOKEN));
-    assert_eq!(records(&output)[0]["bot.task_key"], "unverified");
+    for token in [TOKEN, ALERT_TOKEN] {
+        let text = format!(r#"{{"v":2,"key_id":"{token}","payload":"","sig":""}}"#);
+        std::fs::write(setup.path("envelope.json"), text).unwrap();
+        let output = setup.exec(RUN);
+        assert_eq!(refused(&output), "unknown_key");
+        assert!(!stderr(&output).contains(token));
+        assert_eq!(records(&output)[0]["bot.task_key"], "unverified");
+    }
 }
 
 /// 저장소에 행이 없고 요청도 나가지 않는다.

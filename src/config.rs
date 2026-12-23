@@ -53,6 +53,8 @@ pub struct ExecConfig {
     /// 없으면 GitHub 핸들러를 만들지 않는다.
     pub github: Option<GithubConfig>,
     pub open_pr: Vec<OpenPrEntry>,
+    /// 없으면 음소거 핸들러를 만들지 않는다.
+    pub alertmanager: Option<AlertmanagerConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -72,6 +74,44 @@ impl GithubConfig {
             "exec.github.login"
         } else if !self.token_file.is_absolute() {
             "exec.github.token_file"
+        } else {
+            return Ok(());
+        };
+        Err(ConfigError::BadValue { field })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertmanagerConfig {
+    pub base_url: String,
+    pub auth: AlertmanagerAuth,
+    /// `auth`가 `token_file`일 때만 있다.
+    pub token_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertmanagerAuth {
+    None,
+    TokenFile,
+}
+
+impl AlertmanagerConfig {
+    fn check(&self) -> Result<(), ConfigError> {
+        // `is_base_url`이 받는 http 주소는 127.0.0.1뿐이다
+        let loopback = self.base_url.starts_with("http://");
+        let token_ok = match (self.auth, &self.token_file) {
+            (AlertmanagerAuth::None, None) => true,
+            (AlertmanagerAuth::TokenFile, Some(file)) => file.is_absolute(),
+            _ => false,
+        };
+        let field = if !is_base_url(&self.base_url) {
+            "exec.alertmanager.base_url"
+        } else if self.auth == AlertmanagerAuth::None && !loopback {
+            "exec.alertmanager.auth"
+        } else if !token_ok {
+            "exec.alertmanager.token_file"
         } else {
             return Ok(());
         };
@@ -249,6 +289,7 @@ struct RawExec {
     github: Option<GithubConfig>,
     #[serde(default)]
     open_pr: Vec<OpenPrEntry>,
+    alertmanager: Option<AlertmanagerConfig>,
 }
 
 #[derive(Deserialize)]
@@ -337,6 +378,9 @@ impl TryFrom<RawExec> for ExecConfig {
                 return Err(bad(format!("open_pr {} {}", e.repo, e.base), "duplicate"));
             }
         }
+        if let Some(alertmanager) = &raw.alertmanager {
+            alertmanager.check()?;
+        }
         Ok(ExecConfig {
             allow: raw.allow,
             lists: Lists {
@@ -345,6 +389,7 @@ impl TryFrom<RawExec> for ExecConfig {
             },
             github: raw.github,
             open_pr: raw.open_pr,
+            alertmanager: raw.alertmanager,
         })
     }
 }
@@ -683,6 +728,66 @@ mod tests {
         ] {
             assert!(matches!(exec(toml), Err(ConfigError::Parse(_))), "{toml}");
         }
+    }
+
+    fn alertmanager(base_url: &str, rest: &str) -> Result<AlertmanagerConfig, ConfigError> {
+        let toml = format!("[exec.alertmanager]\nbase_url = {base_url:?}\n{rest}");
+        exec(&toml).map(|cfg| cfg.alertmanager.unwrap())
+    }
+
+    #[test]
+    fn alertmanager_table() {
+        const URL: &str = "https://alerts.example.com";
+        const TOKEN: &str = "auth = \"token_file\"\ntoken_file = \"/run/token\"";
+        for url in [URL, "http://127.0.0.1:20900"] {
+            let cfg = alertmanager(url, TOKEN).unwrap();
+            assert_eq!(cfg.token_file, Some(PathBuf::from("/run/token")));
+        }
+        for (url, rest, field) in [
+            (
+                "http://alerts.example.com",
+                TOKEN,
+                "exec.alertmanager.base_url",
+            ),
+            (
+                "https://alerts.example.com/x",
+                TOKEN,
+                "exec.alertmanager.base_url",
+            ),
+            (URL, "auth = \"token_file\"", "exec.alertmanager.token_file"),
+            (
+                URL,
+                "auth = \"token_file\"\ntoken_file = \"token\"",
+                "exec.alertmanager.token_file",
+            ),
+        ] {
+            let err = alertmanager(url, rest).unwrap_err();
+            assert_eq!(err, ConfigError::BadValue { field }, "{url} {rest}");
+        }
+        for rest in [
+            "token_file = \"/run/token\"",
+            "auth = \"basic\"",
+            "auth = \"token_file\"\ntoken_file = \"/run/token\"\ntoken = \"x\"",
+        ] {
+            let err = alertmanager(URL, rest).unwrap_err();
+            assert!(matches!(err, ConfigError::Parse(_)), "{rest}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn alertmanager_without_auth_is_loopback_only() {
+        const NONE: &str = "auth = \"none\"";
+        let cfg = alertmanager("http://127.0.0.1:20900", NONE).unwrap();
+        assert_eq!(cfg.token_file, None);
+        for url in ["https://alerts.example.com", "https://127.0.0.1:20900"] {
+            let field = "exec.alertmanager.auth";
+            let err = alertmanager(url, NONE).unwrap_err();
+            assert_eq!(err, ConfigError::BadValue { field }, "{url}");
+        }
+        let with_token = format!("{NONE}\ntoken_file = \"/run/token\"");
+        let field = "exec.alertmanager.token_file";
+        let err = alertmanager("http://127.0.0.1:20900", &with_token).unwrap_err();
+        assert_eq!(err, ConfigError::BadValue { field });
     }
 
     #[test]

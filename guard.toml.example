@@ -16,6 +16,12 @@ version = "6aa4853a8d67f1db"
 targets = ["example-org/example-repo"]
 approvals = 1
 
+[[exec.allow]]
+action = "mute_alert"
+version = "41ebe215fcd35f36"
+targets = ["alert:*"]
+approvals = 1
+
 # 정의가 config.<이름>으로 가리키는 목록
 [exec.lists]
 issue_containers = ["example-org/example-repo"]
@@ -39,3 +45,9 @@ token_file = "/run/bot-guard/github-write-token"
 repo = "example-org/example-repo"
 base = "main"
 paths = ["docs/", "README.md"]
+
+# 음소거 핸들러(mute_alert). auth = "none"은 http://127.0.0.1:<포트>일 때만
+[exec.alertmanager]
+base_url = "https://alerts.example.com"
+auth = "token_file"
+token_file = "/run/bot-guard/alertmanager-token"
