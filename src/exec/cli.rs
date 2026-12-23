@@ -163,7 +163,12 @@ struct Tokens {
 
 impl Tokens {
     fn read(cfg: &ExecConfig) -> Result<Tokens, &'static str> {
-        let files: Vec<PathBuf> = cfg.github.iter().map(|g| g.token_file.clone()).collect();
+        let github = cfg.github.as_ref().map(|g| &g.token_file);
+        let alertmanager = cfg
+            .alertmanager
+            .as_ref()
+            .and_then(|a| a.token_file.as_ref());
+        let files: Vec<PathBuf> = github.into_iter().chain(alertmanager).cloned().collect();
         let at_start = read_tokens(&files)?;
         Ok(Tokens { files, at_start })
     }
