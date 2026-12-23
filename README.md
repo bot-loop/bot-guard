@@ -43,16 +43,15 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 | `src/lib.rs` | 크레이트 루트 | 있음 |
 | `src/token.rs` | 토큰 파일 읽기. 프록시와 실행기가 함께 씀 | 있음 |
 | `src/approval/` | 승인 문서 해석과 ed25519 검증 | 있음 |
-| `src/config.rs` | `guard.toml`의 `[approval]` 절(공개 키, 승인자 수, 유효 기간)과 `[exec]` 절(허용 목록, GitHub·Alertmanager·승격 핸들러) | 있음 |
+| `src/config.rs` | `guard.toml`의 `[approval]` 절(공개 키, 승인자 수, 유효 기간)과 `[exec]` 절(허용 목록, GitHub·Alertmanager·승격·IP 차단 핸들러) | 있음 |
 | `src/actions/` | 고정한 `ontology` 액션 정의 해석, 파라미터 검사, `execute` 단계 규칙, CIDR | 있음 |
 | `defs/` | 고정한 `ontology` 커밋과 거기서 만든 `actions.json` | 있음 |
 | `scripts/pins.sh` | `defs/actions.json`, `testdata/bot-record/span-keys.json` 생성과 대조(`--check`) | 있음 |
 | `testdata/bot-record/` | 고정한 `bot-record` 커밋과 그 스키마의 속성 이름 | 있음 |
 | `testdata/approval/v2/vectors.json` | `bot-approval#12`와 공유하는 테스트 벡터(원본) | 있음 |
-| `src/exec/` | 승인 1회 실행 저장소, 재시작 처리, 허용 목록(`allow.rs`), 공통 기록(`record.rs`), HTTP 클라이언트와 오류 분류(`http.rs`), 첨부 확인(`attachments.rs`), `bot-guard exec` 명령(`cli.rs`) | 있음 |
+| `src/exec/` | 승인 1회 실행 저장소, 재시작 처리, 허용 목록(`allow.rs`), 공통 기록(`record.rs`), HTTP 클라이언트와 오류 분류(`http.rs`), 첨부 확인(`attachments.rs`), 차단 목록 파일(`blocklist.rs`), `bot-guard exec` 명령(`cli.rs`) | 있음 |
 | `migrations/` | 실행 저장소 SQLite 스키마 | 있음 |
-| `src/exec/handlers/` | 핸들러 trait, 이슈 생성(`create_issue.rs`), PR 열기(`open_pr.rs`), 알림 음소거(`mute_alert.rs`), 배포 승격(`promote_deploy.rs`). 이름 목록은 `handlers.txt` | 있음 |
-| `src/exec/handlers/` | IP 차단 핸들러 | 계획 |
+| `src/exec/handlers/` | 핸들러 trait, 이슈 생성(`create_issue.rs`), PR 열기(`open_pr.rs`), 알림 음소거(`mute_alert.rs`), 배포 승격(`promote_deploy.rs`), IP 차단(`block_ip.rs`). 이름 목록은 `handlers.txt` | 있음 |
 | `src/sandbox/`, `src/main.rs` | `bot-guard run`, 정책 해석과 검사, srt 백엔드 | 있음 |
 | `testdata/sandbox/` | 정책 예시, 테스트용 가짜 srt | 있음 |
 | `scripts/sandbox-escape.sh` | srt를 직접 부르는 탈출 시험 | 있음 |
@@ -591,6 +590,48 @@ token_file = "/run/bot-guard/alertmanager-token"
 - 되읽기가 다르다고 판정해도 넣은 음소거는 남음. 사람이 만료시키거나 끝 시각에 Alertmanager가 만료시킴
 - 끝 시각이 지난 뒤 목록에 없으면 적용 여부를 정하지 않고 `unknown`으로 둠. Alertmanager가 만료된 음소거를 보관 기간 뒤에 지우기 때문
 
+### IP 차단 핸들러
+
+`block_ip`는 게이트웨이의 차단 목록 파일에 만료가 있는 항목을 넣고 다시 읽어 확인한다. 계약은 `docs/design/v0.1-executor.md`의 #20 절.
+
+되읽기는 목록 파일까지만 본다. 게이트웨이가 이 파일을 적용했는지 읽는 구현이 생기기 전에는 운영 `guard.toml`의 허용 목록에 `block_ip`를 적지 않는다.
+
+```toml
+[exec.block_ip]
+readback_attempts = 3
+readback_interval_ms = 500
+
+[[exec.block_ip.gateways]]
+name = "edge-1"
+file = "/var/lib/bot-guard/edge-1-blocklist.json"
+```
+
+| 키 | 규칙 |
+|---|---|
+| `block_ip.readback_attempts` | 1~10 |
+| `block_ip.readback_interval_ms` | 0~5000. 기다리는 동안 다음 승인도 기다림 |
+| `block_ip.gateways` | 1~16개. `name`과 `file`이 각각 겹치지 않음 |
+| `gateways.name` | 승인의 `gateway`와 같은 이름. 1~1024바이트, 제어 문자 없음. `exec.lists.gateways`에도 적음 |
+| `gateways.file` | 차단 목록 파일의 절대 경로 |
+| `exec.lists.never_block` | 1개 이상의 CIDR. 자기 서비스의 공인 대역과 관리 접속 대역 |
+
+- `cidr`은 표준 표기만 받음(`2001:db8::/48`은 받고 `2001:DB8::/48`은 거부). 사설·예약 등 특수 대역, IPv4 `/24`와 IPv6 `/48`보다 넓은 대역, `never_block`과 겹치는 대역, 만료 전인 기존 항목과 겹치는 대역은 거부
+- 만료 시각은 승인 시각에 `ttl`을 더한 값. 실행이 늦으면 차단이 그만큼 짧아지고, 남은 시간이 60초보다 짧으면 넣지 않음. `ttl`은 정의와 별도로 86400초(하루)까지
+- 되읽을 때는 `proposal_id`로 항목을 찾아 `cidr`과 `expires_at`을 비교함. 없거나 읽지 못하면 `readback_attempts`번까지 다시 읽음
+
+차단 목록 파일:
+
+```json
+{"version":1,"entries":[{"cidr":"198.51.100.7/32","expires_at":1800003600,"proposal_id":"prop-0001"}]}
+```
+
+- 처음 파일 `{"version":1,"entries":[]}`은 운영자가 만듦. 파일이 없거나 형식이 틀리면 만들거나 고치지 않고 실패로 기록함
+- 4194304바이트, 10000개까지. 심볼릭 링크는 거부
+- 쓰기는 같은 폴더의 `<file>.tmp`에 쓴 뒤 이름을 바꿈. 파일이 새 inode가 되므로 게이트웨이는 경로로 다시 열어야 함. 권한, 소유자, 그룹은 원래 파일의 값을 옮기고 옮기지 못하면 바꾸지 않음
+- 실행기와 `exec cleanup`은 `<file>.lock`으로 차례를 정함(최대 5초 대기). 잠금 파일은 만든 계정만 열 수 있으므로 두 명령을 같은 계정으로 실행함. 사람이 파일을 직접 고칠 때는 두 명령을 멈춤
+- `unknown`인 차단이 남아 있는 동안 그 게이트웨이의 `name`과 `file`을 바꾸지 않음. 되읽기가 지금 설정의 파일을 봄
+- 만료된 항목은 `bot-guard exec cleanup`이 지움. 운영 호스트의 타이머로 주기 실행함
+
 ### 첨부
 
 허용 목록을 지난 승인은 선점하기 전에 첨부를 승인 문서의 이름, 크기, SHA-256과 비교한다. 계약은 `docs/design/v0.1-executor.md`의 #25 절.
@@ -641,6 +682,7 @@ token_file = "/run/bot-guard/alertmanager-token"
 bot-guard exec init --store <DB 경로>
 bot-guard exec run --config <guard.toml> --store <DB 경로> --envelope <파일|-> [--attachment <이름>=<파일|->]...
 bot-guard exec reconcile --config <guard.toml> --store <DB 경로>
+bot-guard exec cleanup --config <guard.toml>
 ```
 
 - 옵션은 적은 순서만 받음. `-`는 표준 입력이고 전체에서 한 번만 쓸 수 있음. 파일은 일반 파일만 받음
@@ -651,11 +693,13 @@ bot-guard exec reconcile --config <guard.toml> --store <DB 경로>
 - 기록 줄에 토큰이 있거나 토큰 파일을 다시 읽지 못하면 줄을 쓰지 않음
 - 표준 오류는 `bot-guard: exec: ` 줄. `run`은 `nonce`, `state`, `reason`, `reconcile`은 남은 미확인마다 `nonce`, `action`, `reason`
 - 미확인 알림을 보낼 곳이 아직 없어 `reconcile`은 부를 때마다 보내지 못했다는 줄을 남김
+- `cleanup`은 `exec.block_ip`의 게이트웨이마다 만료된 차단만 지우고 다시 읽어 확인함. 한 곳이 실패해도 나머지를 계속함. 저장소와 토큰 파일은 읽지 않음
+- `cleanup`은 게이트웨이마다 기록 줄 하나와 표준 오류 한 줄(`gateway`, 지운 수 `removed` 또는 실패 `reason`)을 씀
 
 | 종료 코드 | 뜻 |
 |---|---|
-| 0 | `run`은 `succeeded`. `init`은 만듦. `reconcile`은 남은 미확인 없음 |
-| 1 | `failed` |
+| 0 | `run`은 `succeeded`. `init`은 만듦. `reconcile`은 남은 미확인 없음. `cleanup`은 모든 게이트웨이 성공 |
+| 1 | `failed`. `cleanup`은 실패한 게이트웨이가 있음 |
 | 3 | `unknown`이거나 호출 뒤 저장 실패. `reconcile`은 미확인이 남음 |
 | 4 | 실행은 끝났고 기록 줄을 쓰지 못함. 상태는 표준 오류와 저장소에 있음 |
 | 125 | 바깥 시스템을 바꾸기 전에 거부. 표준 오류 마지막 줄이 `bot-guard: refused: <코드>: <설명>` |
@@ -677,6 +721,7 @@ bot-guard exec reconcile --config <guard.toml> --store <DB 경로>
 | 실행한 건 | 「승인 1회 실행」의 표 | `bot.category`에 저장소의 `reason`. 되읽기를 거쳤으면 `readback` 단계가 붙음 | 있음 |
 | 승인을 검증한 뒤 거부한 건 | `failure` | `bot.refusal`에 거부 코드 | 있음 |
 | 승인을 검증하지 못한 건 | `failure` | `bot.refusal`에 거부 코드 | 없음. `bot.task_key`는 `unverified` |
+| 만료된 차단 정리(`Record::cleanup`) | `success`, `failure` | `bot.category`는 `cleanup` | 없음. `bot.trigger`는 `schedule`, `bot.task_key`는 `cleanup:<게이트웨이>` |
 
 - 저장소의 행에서 다시 만들 수 있어 내보내기에 실패해도 실행 결과는 그대로다. `started` 행은 기록이 없다
 - 핸들러와 사람이 적은 글(`detail`)은 넣지 않는다. `Record::line`은 부르는 쪽이 준 유출 검사에 걸리면 내용 대신 오류를 돌려준다
@@ -744,7 +789,8 @@ CI의 `deny` job이 cargo-deny 0.22.3으로 `deny.toml`을 검사한다. 실행 
 - 배포 도구가 정해지지 않아 승격 뒤의 동기화 상태와 실행 중 digest는 확인하지 않는다
 - 음소거 핸들러는 mock 서버와 macOS에 띄운 Alertmanager 0.35.1 한 대(127.0.0.1, 인증 없음)로 확인했다. `endsAt`은 같은 시각으로, `comment`의 줄바꿈은 그대로 돌아왔다. 토큰을 쓰는 원격 Alertmanager, 여러 대로 띄웠을 때 넣은 곳과 읽은 곳의 지연에 `settle_secs`(60초)가 맞는지, 실제 알림이 음소거되는지는 확인하지 못했다
 - 음소거 핸들러는 매처가 `alert` 객체와 같은 규칙인지 보지 않는다. 제안과 서명 단계의 규칙이 맡는다
-- 게이트웨이 되읽기는 확인하지 못했다. 핸들러 이슈에서 정한다
+- IP 차단 핸들러와 `exec cleanup`은 임시 폴더의 목록 파일로 확인했다. 게이트웨이가 이 파일을 읽어 실제로 막는지, `expires_at`을 스스로 지키는지는 확인하지 못했다(게이트웨이가 정해지지 않음, `ops-board#18`). 게이트웨이가 만료를 지키지 않으면 `cleanup`이 멈춘 동안 차단이 남는다
+- 차단 목록 파일은 쓰는 도중의 전원 차단, 네트워크 파일 시스템에서 확인하지 못했다. 시계가 앞으로 크게 뛴 호스트에서 `cleanup`을 돌리면 만료 전 항목이 지워진다. 시각 동기화는 운영 호스트의 전제다
 - 허용 목록은 시험용 핸들러로 확인했다
 - 실행기 명령은 127.0.0.1의 mock 서버로 `create_issue`와 `mute_alert`를 끝까지 돌려 확인했다. 승인 서비스가 봉투와 첨부를 이 명령에 넘기는 연결과 `reconcile`의 주기 실행(#2)은 아직 없다
 - 선점한 뒤 호출 전에 죽은 실행은 다음에 저장소를 열 때 `failed/interrupted_before_call`이 되고 기록 줄은 나가지 않는다. 저장소의 행으로만 남는다

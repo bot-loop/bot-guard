@@ -399,6 +399,36 @@ fn record_survives_expiry() {
     assert_eq!(before["attrs"]["bot.approved_by"], "alice");
 }
 
+/// 기대값은 설계 문서 #20 절의 「만료 정리」를 글자로 옮긴 것이다.
+#[test]
+fn cleanup_record_has_contract_shape() {
+    let keys = span_keys();
+    for (ok, status) in [(true, "success"), (false, "failure")] {
+        let run = parsed(&Record::cleanup("edge-1", ok, NOW, NOW + 2));
+        let want = json!({
+            "attrs": {
+                "bot.id": "bot-guard",
+                "bot.version": env!("CARGO_PKG_VERSION"),
+                "bot.trigger": "schedule",
+                "bot.task_key": "cleanup:edge-1",
+                "bot.execution_status": status,
+                "bot.data_scope": "internal",
+                "bot.category": "cleanup",
+                "bot.approval_status": "none",
+            },
+            "start": "2027-01-15T08:01:50Z",
+            "end": "2027-01-15T08:01:52Z",
+        });
+        assert_eq!(run, want);
+        let attrs = run["attrs"].as_object().unwrap();
+        assert!(keys.required.iter().all(|key| attrs.contains_key(key)));
+        assert!(attrs.keys().all(|key| keys.keys.contains(key)));
+    }
+    // 시계가 뒤로 가도 끝이 시작보다 이르지 않다
+    let run = parsed(&Record::cleanup("edge-1", true, NOW, NOW - 5));
+    assert_eq!(run["end"], run["start"]);
+}
+
 #[test]
 fn missing_row_has_no_record() {
     let (_dir, fake) = setup();

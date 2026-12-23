@@ -64,6 +64,16 @@ env = "prod"
 path = "apps/checkout/prod/kustomization.yaml"
 line_prefix = "    digest: sha256:"
 
+# IP 차단 핸들러(block_ip)와 exec cleanup. 차단 목록 파일은 {"version":1,"entries":[]}로 미리 만들어 둠.
+# exec.lists.never_block에 자기 서비스의 공인 대역과 관리 접속 대역을 적어야 함
+[exec.block_ip]
+readback_attempts = 3
+readback_interval_ms = 500
+
+[[exec.block_ip.gateways]]
+name = "edge-1"
+file = "/var/lib/bot-guard/edge-1-blocklist.json"
+
 # 음소거 핸들러(mute_alert). auth = "none"은 http://127.0.0.1:<포트>일 때만
 [exec.alertmanager]
 base_url = "https://alerts.example.com"

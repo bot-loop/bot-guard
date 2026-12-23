@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use ed25519_dalek::VerifyingKey;
 use serde::Deserialize;
 
-use crate::actions::ActionTypes;
+use crate::actions::{ActionTypes, Cidr};
 use crate::approval::{ActionDefs, decode_key_bytes, has_control};
 use crate::exec::handlers::github::{is_branch, is_login, is_path, is_repo};
 use crate::proxy::config::is_base_url;
@@ -57,6 +57,8 @@ pub struct ExecConfig {
     pub alertmanager: Option<AlertmanagerConfig>,
     /// 이 값이나 `github`가 없으면 승격 핸들러를 만들지 않는다.
     pub promote: Option<PromoteConfig>,
+    /// 없으면 IP 차단 핸들러를 만들지 않는다.
+    pub block_ip: Option<BlockIpConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -170,10 +172,14 @@ pub struct PromoteFile {
     pub line_prefix: String,
 }
 
+/// 1~`max`바이트이고 제어 문자가 없다.
+fn line_ok(s: &str, max: usize) -> bool {
+    (1..=max).contains(&s.len()) && !has_control(s)
+}
+
 impl PromoteFile {
     fn check(&self) -> Result<(), ConfigError> {
         // 서비스와 환경은 커밋 메시지의 첫 줄에 들어간다
-        let line_ok = |s: &str, max| (1..=max).contains(&s.len()) && !has_control(s);
         let field = if !line_ok(&self.service, 1024) {
             "exec.promote.files.service"
         } else if !line_ok(&self.env, 1024) {
@@ -214,6 +220,81 @@ impl PromoteConfig {
             }
         }
         Ok(())
+    }
+}
+
+/// 차단 목록을 가진 게이트웨이와 되읽기 재시도.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockIpConfig {
+    pub readback_attempts: u32,
+    pub readback_interval_ms: u64,
+    pub gateways: Vec<BlockGateway>,
+    /// `exec.lists.never_block`. 비어 있지 않다.
+    pub never_block: Vec<Cidr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlockGateway {
+    pub name: String,
+    /// 차단 목록 파일. 없으면 만들지 않는다.
+    pub file: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBlockIp {
+    readback_attempts: u32,
+    readback_interval_ms: u64,
+    gateways: Vec<BlockGateway>,
+}
+
+impl RawBlockIp {
+    fn read(self, lists: &BTreeMap<String, Vec<String>>) -> Result<BlockIpConfig, ConfigError> {
+        let field = if !(1..=10).contains(&self.readback_attempts) {
+            Some("exec.block_ip.readback_attempts")
+        } else if self.readback_interval_ms > 5000 {
+            Some("exec.block_ip.readback_interval_ms")
+        } else if !(1..=16).contains(&self.gateways.len()) {
+            Some("exec.block_ip.gateways")
+        } else if !self.gateways.iter().all(|g| line_ok(&g.name, 1024)) {
+            Some("exec.block_ip.gateways.name")
+        } else if !self
+            .gateways
+            .iter()
+            .all(|g| g.file.is_absolute() && g.file.file_name().is_some())
+        {
+            Some("exec.block_ip.gateways.file")
+        } else {
+            None
+        };
+        if let Some(field) = field {
+            return Err(ConfigError::BadValue { field });
+        }
+        let bad = |entry: String, reason| ConfigError::BadExec { entry, reason };
+        for (i, g) in self.gateways.iter().enumerate() {
+            if self.gateways[..i]
+                .iter()
+                .any(|p| p.name == g.name || p.file == g.file)
+            {
+                return Err(bad(format!("block_ip {}", g.name), "duplicate"));
+            }
+        }
+        let never_block = lists
+            .get("never_block")
+            .ok_or_else(|| bad("never_block".into(), "list_missing"))?
+            .iter()
+            .map(|s| Cidr::parse(s))
+            .collect::<Option<Vec<_>>>()
+            // 빈 목록은 보호할 대역을 적는 것을 잊은 설정으로 본다
+            .filter(|list| !list.is_empty())
+            .ok_or_else(|| bad("never_block".into(), "list_value"))?;
+        Ok(BlockIpConfig {
+            readback_attempts: self.readback_attempts,
+            readback_interval_ms: self.readback_interval_ms,
+            gateways: self.gateways,
+            never_block,
+        })
     }
 }
 
@@ -359,6 +440,7 @@ struct RawExec {
     open_pr: Vec<OpenPrEntry>,
     alertmanager: Option<AlertmanagerConfig>,
     promote: Option<PromoteConfig>,
+    block_ip: Option<RawBlockIp>,
 }
 
 #[derive(Deserialize)]
@@ -453,6 +535,7 @@ impl TryFrom<RawExec> for ExecConfig {
         if let Some(promote) = &raw.promote {
             promote.check()?;
         }
+        let block_ip = raw.block_ip.map(|b| b.read(&raw.lists)).transpose()?;
         Ok(ExecConfig {
             allow: raw.allow,
             lists: Lists {
@@ -463,6 +546,7 @@ impl TryFrom<RawExec> for ExecConfig {
             open_pr: raw.open_pr,
             alertmanager: raw.alertmanager,
             promote: raw.promote,
+            block_ip,
         })
     }
 }
@@ -990,5 +1074,105 @@ mod tests {
             let err = files(&wrong).unwrap_err();
             assert!(matches!(err, ConfigError::Parse(_)), "{wrong}: {err:?}");
         }
+    }
+
+    fn block_ip(
+        head: &str,
+        gateways: &str,
+        never_block: &str,
+    ) -> Result<BlockIpConfig, ConfigError> {
+        let toml = format!("[exec.lists]\n{never_block}\n[exec.block_ip]\n{head}\n{gateways}");
+        exec(&toml).map(|cfg| cfg.block_ip.unwrap())
+    }
+
+    fn gateway(name: &str, file: &str) -> String {
+        // JSON 문자열은 TOML 문자열로도 읽힌다
+        let (name, file) = (serde_json::json!(name), serde_json::json!(file));
+        format!("[[exec.block_ip.gateways]]\nname = {name}\nfile = {file}\n")
+    }
+
+    const READBACK: &str = "readback_attempts = 3\nreadback_interval_ms = 500";
+    const NEVER_BLOCK: &str = "never_block = [\"203.0.113.0/24\"]";
+
+    #[test]
+    fn block_ip_table() {
+        let one = gateway("edge-1", "/var/lib/a.json");
+        let two = one.clone() + &gateway("edge-2", "/var/lib/b.json");
+        let cfg = block_ip(READBACK, &two, NEVER_BLOCK).unwrap();
+        assert_eq!((cfg.readback_attempts, cfg.readback_interval_ms), (3, 500));
+        assert_eq!(cfg.gateways[1].name, "edge-2");
+        assert_eq!(cfg.gateways[1].file, PathBuf::from("/var/lib/b.json"));
+        assert_eq!(cfg.never_block, [Cidr::parse("203.0.113.0/24").unwrap()]);
+
+        let head = |attempts: i64, interval: i64| {
+            format!("readback_attempts = {attempts}\nreadback_interval_ms = {interval}")
+        };
+        for (attempts, interval, field) in [
+            (1, 0, None),
+            (10, 5000, None),
+            (0, 0, Some("exec.block_ip.readback_attempts")),
+            (11, 0, Some("exec.block_ip.readback_attempts")),
+            (1, 5001, Some("exec.block_ip.readback_interval_ms")),
+        ] {
+            let got = block_ip(&head(attempts, interval), &one, NEVER_BLOCK).err();
+            let want = field.map(|field| ConfigError::BadValue { field });
+            assert_eq!(got, want, "{attempts} {interval}");
+        }
+        let count = |n: usize| -> String {
+            (0..n)
+                .map(|i| gateway(&format!("g{i}"), &format!("/g{i}")))
+                .collect()
+        };
+        assert!(block_ip(READBACK, &count(16), NEVER_BLOCK).is_ok());
+        for (gateways, field) in [
+            (count(17), "exec.block_ip.gateways"),
+            ("gateways = []".into(), "exec.block_ip.gateways"),
+            (gateway("", "/a"), "exec.block_ip.gateways.name"),
+            (gateway("a\nb", "/a"), "exec.block_ip.gateways.name"),
+            (gateway("a", "a.json"), "exec.block_ip.gateways.file"),
+            (gateway("a", "/"), "exec.block_ip.gateways.file"),
+            (gateway("a", "/a/.."), "exec.block_ip.gateways.file"),
+        ] {
+            let err = block_ip(READBACK, &gateways, NEVER_BLOCK).unwrap_err();
+            assert_eq!(err, ConfigError::BadValue { field }, "{gateways}");
+        }
+        for again in [
+            gateway("edge-1", "/var/lib/c.json"),
+            gateway("edge-3", "/var/lib/a.json"),
+        ] {
+            let err = block_ip(READBACK, &(two.clone() + &again), NEVER_BLOCK).unwrap_err();
+            let ConfigError::BadExec { reason, .. } = err else {
+                panic!("{err:?}")
+            };
+            assert_eq!(reason, "duplicate");
+        }
+        for (head, gateways) in [
+            ("readback_attempts = 3", one.as_str()),
+            ("readback_interval_ms = 500", &one),
+            (READBACK, ""),
+            (READBACK, &(one.clone() + "api = \"x\"")),
+        ] {
+            let err = block_ip(head, gateways, NEVER_BLOCK).unwrap_err();
+            assert!(matches!(err, ConfigError::Parse(_)), "{head} {gateways}");
+        }
+    }
+
+    #[test]
+    fn empty_never_block_is_refused() {
+        let one = gateway("edge-1", "/var/lib/a.json");
+        for (list, reason) in [
+            ("", "list_missing"),
+            ("never_block = []", "list_value"),
+            ("never_block = [\"example.com\"]", "list_value"),
+            (
+                "never_block = [\"203.0.113.0/24\", \"203.0.113.1/24\"]",
+                "list_value",
+            ),
+        ] {
+            let err = block_ip(READBACK, &one, list).unwrap_err();
+            assert_eq!(err, bad("never_block", reason), "{list}");
+        }
+        // 차단 설정이 없으면 목록도 필요하지 않다
+        assert_eq!(exec("[exec]").unwrap().block_ip, None);
     }
 }

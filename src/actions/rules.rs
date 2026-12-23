@@ -14,7 +14,7 @@ use crate::config::{Lists, Window};
 
 /// 특수 대역. IPv4와 IPv6 특수 용도 주소, IPv6 주소 공간의 IANA 등록부에서 옮겼다.
 /// 문서용 대역은 넣지 않는다. 근거는 `docs/design/v0.1-executor.md` #4 절.
-const SPECIAL: &[(&str, &[&str])] = &[
+pub(crate) const SPECIAL: &[(&str, &[&str])] = &[
     (
         "private",
         &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"],

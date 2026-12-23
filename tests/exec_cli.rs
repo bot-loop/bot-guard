@@ -162,6 +162,10 @@ impl Setup {
                 "/run/bot-guard/alertmanager-token",
                 self.text("alert-token"),
             ),
+            (
+                "/var/lib/bot-guard/edge-1-blocklist.json",
+                self.text("edge-1.json"),
+            ),
         ] {
             assert!(config.contains(from), "{from}");
             config = config.replace(from, &to);
@@ -216,6 +220,7 @@ const RUN: &str =
     "run --config guard.toml --store exec.db --envelope envelope.json --attachment body.md=body.md";
 const RUN_MUTE: &str = "run --config guard.toml --store exec.db --envelope envelope.json";
 const RECONCILE: &str = "reconcile --config guard.toml --store exec.db";
+const CLEANUP: &str = "cleanup --config guard.toml";
 
 fn now() -> i64 {
     Timestamp::now().as_second()
@@ -252,6 +257,15 @@ fn mute_envelope(id: char, reason: &str) -> Vec<u8> {
         "attachments": [],
     });
     approved(id, reason, action)
+}
+
+fn block_envelope(id: char, cidr: &str) -> Vec<u8> {
+    let action = json!({
+        "action": "block_ip", "target": cidr, "action_type_version": "ab81c8a3d1eec975",
+        "params": { "cidr": cidr, "ttl": 3600, "gateway": "edge-1", "evidence": "alert:1" },
+        "attachments": [], "approvers": ["alice", "bob"],
+    });
+    approved(id, "test", action)
 }
 
 /// `action`에 나머지 필드를 채워 서명한 봉투.
@@ -665,4 +679,139 @@ fn startup_refusals() {
 
     assert_eq!(setup.requests(), 0);
     assert_eq!(code(&setup.exec(&RUN.replace("guard.toml", "max.toml"))), 0);
+}
+
+/// 차단 목록 파일의 내용. 항목은 `(대역, 만료 시각, 제안)`.
+fn blocklist(entries: &[(&str, i64, &str)]) -> Value {
+    let entry = |(cidr, expires_at, proposal_id): &(&str, i64, &str)| json!({ "cidr": cidr, "expires_at": expires_at, "proposal_id": proposal_id });
+    json!({ "version": 1, "entries": entries.iter().map(entry).collect::<Vec<_>>() })
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// 승인한 차단은 목록에 남고 겹치는 다음 승인은 거부된다. 만료 전이라 정리해도 그대로다.
+#[test]
+fn block_survives_cleanup() {
+    let setup = Setup::new("block");
+    let allow = "\n[[exec.allow]]\naction = \"block_ip\"\nversion = \"ab81c8a3d1eec975\"\ntargets = [\"*\"]\napprovals = 2\n";
+    std::fs::write(setup.path("guard.toml"), setup.config() + allow).unwrap();
+    let list = setup.path("edge-1.json");
+    std::fs::write(&list, blocklist(&[]).to_string()).unwrap();
+    let run = |id: char, cidr: &str| {
+        std::fs::write(setup.path("envelope.json"), block_envelope(id, cidr)).unwrap();
+        setup.exec(RUN_MUTE)
+    };
+
+    let output = run('a', "198.51.100.7/32");
+    assert_eq!(code(&output), 0, "{output:?}");
+    let record = &records(&output)[0];
+    assert_eq!(record["bot.execution_status"], "success");
+    assert_eq!(record["bot.category"], "readback_ok");
+    assert_eq!(record["bot.external_ref"], "edge-1/198.51.100.7/32");
+    let blocked = read_json(&list);
+    assert_eq!(blocked["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(blocked["entries"][0]["cidr"], "198.51.100.7/32");
+    assert_eq!(blocked["entries"][0]["proposal_id"], "prop-a");
+
+    let output = run('b', "198.51.100.0/24");
+    assert_eq!(code(&output), 1, "{output:?}");
+    assert_eq!(records(&output)[0]["bot.category"], "check_failed");
+    assert_eq!(refused(&run('c', "10.0.0.0/24")), "not_allowed");
+    assert_eq!(code(&setup.exec(CLEANUP)), 0);
+    assert_eq!(read_json(&list), blocked);
+}
+
+#[test]
+fn cleanup_removes_expired_and_reports_each_gateway() {
+    let setup = Setup::new("cleanup");
+    let paths = ["edge-1", "edge-2", "edge-3"].map(|name| setup.path(&format!("{name}.json")));
+    let mut config = setup.config();
+    for (name, path) in [("edge-2", &paths[1]), ("edge-3", &paths[2])] {
+        config += &format!("\n[[exec.block_ip.gateways]]\nname = {name:?}\nfile = {path:?}\n");
+    }
+    std::fs::write(setup.path("guard.toml"), config).unwrap();
+    let later = now() + 3600;
+    let active = ("198.51.100.2/32", later, "b");
+    let mixed = blocklist(&[("198.51.100.1/32", now() - 1, "a"), active]).to_string();
+    std::fs::write(&paths[0], &mixed).unwrap();
+    std::fs::write(&paths[1], "{").unwrap();
+    std::fs::write(&paths[2], &mixed).unwrap();
+    // 정리는 저장소와 토큰 파일을 쓰지 않는다
+    for name in ["exec.db", "token", "alert-token"] {
+        std::fs::remove_file(setup.path(name)).unwrap();
+    }
+
+    let output = setup.exec(CLEANUP);
+    assert_eq!(code(&output), 1, "{output:?}");
+    let want = "bot-guard: exec: gateway=edge-1 removed=1\n\
+                bot-guard: exec: gateway=edge-2 reason=blocklist_malformed\n\
+                bot-guard: exec: gateway=edge-3 removed=1\n";
+    assert_eq!(stderr(&output), want);
+    let records = records(&output);
+    let field = |key: &str| -> Vec<&str> {
+        let values = records.iter().map(|r| r[key].as_str().unwrap());
+        values.collect()
+    };
+    let keys = ["cleanup:edge-1", "cleanup:edge-2", "cleanup:edge-3"];
+    assert_eq!(field("bot.task_key"), keys);
+    let statuses = ["success", "failure", "success"];
+    assert_eq!(field("bot.execution_status"), statuses);
+    for path in [&paths[0], &paths[2]] {
+        assert_eq!(read_json(path), blocklist(&[active]));
+    }
+    assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(), "{");
+    assert!(!setup.path("exec.db").exists());
+    assert_eq!(setup.requests(), 0);
+
+    // 실패가 있으면 기록 줄을 쓰지 못해도 1, 모두 성공이면 4
+    let broken = || {
+        let mut command = setup.command(CLEANUP);
+        code(&command.stdout(broken_pipe()).output().unwrap())
+    };
+    assert_eq!(broken(), 1);
+    std::fs::write(&paths[1], blocklist(&[]).to_string()).unwrap();
+    assert_eq!(broken(), 4);
+    assert_eq!(code(&setup.exec(CLEANUP)), 0);
+}
+
+#[test]
+fn cleanup_startup_refusals() {
+    let setup = Setup::new("cleanup-startup");
+    let config = setup.config();
+    let (head, _) = config.split_once("[[exec.allow]]").unwrap();
+    std::fs::write(setup.path("no-exec.toml"), head).unwrap();
+    std::fs::write(setup.path("no-block.toml"), format!("{head}[exec]\n")).unwrap();
+    std::fs::write(setup.path("typo.toml"), format!("{config}\ntokn = 1\n")).unwrap();
+    for (file, want) in [
+        ("none.toml", "config_unreadable"),
+        ("typo.toml", "config_malformed"),
+        ("no-exec.toml", "exec_config_missing"),
+        ("no-block.toml", "exec_config_missing"),
+    ] {
+        let output = setup.exec(&CLEANUP.replace("guard.toml", file));
+        assert_eq!(refused(&output), want, "{file}");
+        assert_eq!(output.stdout, b"");
+    }
+    let extra = setup.exec(&format!("{CLEANUP} --store exec.db"));
+    assert_eq!(refused(&extra), "usage");
+    // 없는 목록 파일은 만들지 않고 실패로 적는다
+    let output = setup.exec(CLEANUP);
+    assert_eq!(code(&output), 1);
+    assert!(stderr(&output).contains("reason=blocklist_missing"));
+    assert_eq!(records(&output)[0]["bot.execution_status"], "failure");
+    let list = setup.path("edge-1.json");
+    assert!(!list.exists());
+    // FIFO를 열다 멈추지 않는다
+    assert!(
+        Command::new("mkfifo")
+            .arg(&list)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = setup.exec(CLEANUP);
+    assert_eq!(code(&output), 1);
+    assert!(stderr(&output).contains("reason=blocklist_io"));
 }

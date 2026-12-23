@@ -1,6 +1,6 @@
 //! `bot-guard run --policy <파일> -- <명령> [인자...]`,
 //! `bot-guard proxy --config <파일> --listen <주소>`, `bot-guard mcp --connect <주소>`,
-//! `bot-guard exec init|run|reconcile`.
+//! `bot-guard exec init|run|reconcile|cleanup`.
 //! 계약은 `docs/design/tasks/bg-11.md`, `bg-16.md`, `docs/design/v0.3-proxy.md`, `v0.1-executor.md`.
 
 use std::ffi::OsString;
