@@ -23,7 +23,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const KILL_GRACE: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(10);
 /// 확인 스크립트에서 시스템 호출 필터가 걸리지 않았음을 알리는 종료 코드.
-const UNFILTERED: i32 = 9;
+pub(super) const UNFILTERED: i32 = 9;
 
 /// 실행 한 번이 쓰는 디렉터리. 끝나면 지운다.
 pub struct RunDirs {
@@ -267,7 +267,7 @@ fn run_probe(launch: &Launch, policy: &Resolved, signals: &mut Signals) -> Resul
 /// `status`는 런처의 `/proc/self/status`. 런처가 물려받아 자식에게도 걸리는 필터를
 /// 백엔드의 것으로 세지 않도록 `added`만큼 늘었는지 본다.
 #[cfg(any(target_os = "linux", test))]
-fn filter_check(status: &str, added: u32) -> Result<String, Refusal> {
+pub(super) fn filter_check(status: &str, added: u32) -> Result<String, Refusal> {
     let inherited: u32 = status
         .lines()
         .find_map(|l| l.strip_prefix("Seccomp_filters:"))

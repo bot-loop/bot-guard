@@ -59,6 +59,7 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 | `scripts/sandbox-connect.mjs` | 프록시에 호스트 바이트를 그대로 보내는 시험용 클라이언트 | 있음 |
 | `scripts/sandbox-launcher.sh` | 실제 srt로 런처의 격리 확인 | 있음 |
 | `scripts/sandbox-refused.sh` | 샌드박스를 띄울 수 없는 상태에서 런처가 거부하는지 확인 | 있음 |
+| `scripts/sandbox-filters.sh` | 실제 srt가 거는 seccomp 필터 수와, 하나만 걸렸을 때 런처가 거부하는지 확인(Linux) | 있음 |
 | `scripts/sandbox-syscall.pl` | 시스템 호출을 번호로 부르는 탈출 시험용 프로그램(Linux) | 있음 |
 | `scripts/sandbox-macos.pl` | 유닉스 소켓, UDP, DNS, 환경 변수, 새 세션 탈출 시험용 프로그램(macOS) | 있음 |
 | `src/proxy/` | 읽기 전용 도구 프록시(`bot-guard proxy`) | 있음 |
