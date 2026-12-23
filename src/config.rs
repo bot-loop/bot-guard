@@ -7,7 +7,7 @@ use ed25519_dalek::VerifyingKey;
 use serde::Deserialize;
 
 use crate::actions::ActionTypes;
-use crate::approval::{ActionDefs, decode_key_bytes};
+use crate::approval::{ActionDefs, decode_key_bytes, has_control};
 use crate::exec::handlers::github::{is_branch, is_login, is_path, is_repo};
 use crate::proxy::config::is_base_url;
 
@@ -55,6 +55,8 @@ pub struct ExecConfig {
     pub open_pr: Vec<OpenPrEntry>,
     /// 없으면 음소거 핸들러를 만들지 않는다.
     pub alertmanager: Option<AlertmanagerConfig>,
+    /// 이 값이나 `github`가 없으면 승격 핸들러를 만들지 않는다.
+    pub promote: Option<PromoteConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -146,6 +148,72 @@ impl OpenPrEntry {
             return Ok(());
         };
         Err(ConfigError::BadValue { field })
+    }
+}
+
+/// 승격이 커밋하는 설정 저장소와 그 안에서 고칠 수 있는 줄.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromoteConfig {
+    pub repo: String,
+    pub branch: String,
+    pub files: Vec<PromoteFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromoteFile {
+    pub service: String,
+    pub env: String,
+    pub path: String,
+    /// 고치는 줄에서 소문자 16진 64자 앞의 전부.
+    pub line_prefix: String,
+}
+
+impl PromoteFile {
+    fn check(&self) -> Result<(), ConfigError> {
+        // 서비스와 환경은 커밋 메시지의 첫 줄에 들어간다
+        let line_ok = |s: &str, max| (1..=max).contains(&s.len()) && !has_control(s);
+        let field = if !line_ok(&self.service, 1024) {
+            "exec.promote.files.service"
+        } else if !line_ok(&self.env, 1024) {
+            "exec.promote.files.env"
+        } else if !is_path(&self.path) {
+            "exec.promote.files.path"
+        } else if !line_ok(&self.line_prefix, 200) {
+            "exec.promote.files.line_prefix"
+        } else {
+            return Ok(());
+        };
+        Err(ConfigError::BadValue { field })
+    }
+}
+
+impl PromoteConfig {
+    fn check(&self) -> Result<(), ConfigError> {
+        let field = if !is_repo(&self.repo) {
+            Some("exec.promote.repo")
+        } else if !is_branch(&self.branch) {
+            Some("exec.promote.branch")
+        } else if !(1..=256).contains(&self.files.len()) {
+            Some("exec.promote.files")
+        } else {
+            None
+        };
+        if let Some(field) = field {
+            return Err(ConfigError::BadValue { field });
+        }
+        let mut seen = BTreeSet::new();
+        for file in &self.files {
+            file.check()?;
+            if !seen.insert((&file.service, &file.env)) {
+                return Err(ConfigError::BadExec {
+                    entry: format!("promote {} {}", file.service, file.env),
+                    reason: "duplicate",
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -290,6 +358,7 @@ struct RawExec {
     #[serde(default)]
     open_pr: Vec<OpenPrEntry>,
     alertmanager: Option<AlertmanagerConfig>,
+    promote: Option<PromoteConfig>,
 }
 
 #[derive(Deserialize)]
@@ -381,6 +450,9 @@ impl TryFrom<RawExec> for ExecConfig {
         if let Some(alertmanager) = &raw.alertmanager {
             alertmanager.check()?;
         }
+        if let Some(promote) = &raw.promote {
+            promote.check()?;
+        }
         Ok(ExecConfig {
             allow: raw.allow,
             lists: Lists {
@@ -390,6 +462,7 @@ impl TryFrom<RawExec> for ExecConfig {
             github: raw.github,
             open_pr: raw.open_pr,
             alertmanager: raw.alertmanager,
+            promote: raw.promote,
         })
     }
 }
@@ -843,5 +916,79 @@ mod tests {
                 field: "exec.open_pr"
             }
         );
+    }
+
+    #[test]
+    fn promote_table() {
+        let file = |key: &str, value: &str| {
+            let mut toml = String::from("[[exec.promote.files]]\n");
+            for (name, good) in [
+                ("service", "service:checkout"),
+                ("env", "prod"),
+                ("path", "apps/checkout/prod/kustomization.yaml"),
+                ("line_prefix", "    digest: sha256:"),
+            ] {
+                // JSON 문자열은 TOML 문자열로도 읽힌다
+                let value = serde_json::json!(if name == key { value } else { good });
+                toml.push_str(&format!("{name} = {value}\n"));
+            }
+            toml
+        };
+        let promote = |repo: &str, branch: &str, files: &str| {
+            let head = format!("[exec.promote]\nrepo = {repo:?}\nbranch = {branch:?}\n");
+            exec(&(head + files)).map(|cfg| cfg.promote.unwrap())
+        };
+        let files = |files: &str| promote("example-org/example-config", "main", files);
+
+        let one = file("", "");
+        let staging = file("env", "staging");
+        let cfg = files(&(one.clone() + &staging)).unwrap();
+        assert_eq!(cfg.files.len(), 2);
+        assert_eq!(cfg.files[0].line_prefix, "    digest: sha256:");
+        assert_eq!(
+            files(&(one.clone() + &staging + &one)).unwrap_err(),
+            bad("promote service:checkout prod", "duplicate")
+        );
+        assert!(files(&file("line_prefix", &"a".repeat(200))).is_ok());
+
+        let long = "a".repeat(201);
+        for (key, value, field) in [
+            ("service", "", "exec.promote.files.service"),
+            ("service", "a\nb", "exec.promote.files.service"),
+            ("env", "", "exec.promote.files.env"),
+            ("env", "prod\n", "exec.promote.files.env"),
+            ("path", "", "exec.promote.files.path"),
+            ("path", "/apps/a.yaml", "exec.promote.files.path"),
+            ("path", "apps/../a.yaml", "exec.promote.files.path"),
+            ("path", ".github/a.yml", "exec.promote.files.path"),
+            ("line_prefix", "", "exec.promote.files.line_prefix"),
+            ("line_prefix", "a\n", "exec.promote.files.line_prefix"),
+            ("line_prefix", &long, "exec.promote.files.line_prefix"),
+        ] {
+            let err = files(&file(key, value)).unwrap_err();
+            assert_eq!(err, ConfigError::BadValue { field }, "{key} {value:?}");
+        }
+        for (repo, branch, field) in [
+            ("example-org", "main", "exec.promote.repo"),
+            ("example-org/a", "a//b", "exec.promote.branch"),
+        ] {
+            let err = promote(repo, branch, &one).unwrap_err();
+            assert_eq!(err, ConfigError::BadValue { field });
+        }
+
+        let count = |n: usize| -> String {
+            (0..n)
+                .map(|i| file("service", &format!("service:{i}")))
+                .collect()
+        };
+        assert_eq!(files(&count(256)).unwrap().files.len(), 256);
+        for wrong in [count(257), "files = []".into()] {
+            let field = "exec.promote.files";
+            assert_eq!(files(&wrong).unwrap_err(), ConfigError::BadValue { field });
+        }
+        for wrong in [String::new(), one + "mode = \"100755\"\n"] {
+            let err = files(&wrong).unwrap_err();
+            assert!(matches!(err, ConfigError::Parse(_)), "{wrong}: {err:?}");
+        }
     }
 }

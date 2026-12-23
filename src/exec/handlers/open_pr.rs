@@ -3,18 +3,19 @@
 
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 
-use super::github::{GitHub, Object, Post, Sha, User, declared_sha256, is_path, sha256_hex, text};
+use super::github::{
+    GitHub, ListedCommit, Post, TreeEntry, User, commit_marker, declared_sha256, is_path,
+    sha256_hex, text,
+};
 use super::{ExecuteError, Handler, Observation};
 use crate::approval::Approval;
 use crate::config::OpenPrEntry;
 use crate::exec::attachments::Attachments;
-use crate::exec::http::{Failure, Method, encode};
+use crate::exec::http::{Method, encode};
 
 const MAX_FILES: usize = 20;
-const RAW: &str = "application/vnd.github.raw+json";
-const FILE_MODE: &str = "100644";
 
 pub(super) struct OpenPr {
     pub(super) github: GitHub,
@@ -53,30 +54,6 @@ impl Changes {
 }
 
 #[derive(Deserialize)]
-struct Ref {
-    object: Object,
-}
-
-#[derive(Deserialize)]
-struct Tree {
-    truncated: bool,
-    tree: Vec<TreeEntry>,
-}
-
-#[derive(Deserialize)]
-struct TreeEntry {
-    path: String,
-    mode: String,
-    #[serde(rename = "type")]
-    kind: String,
-}
-
-#[derive(Deserialize)]
-struct GitCommit {
-    tree: Object,
-}
-
-#[derive(Deserialize)]
 struct Pull {
     number: u64,
     title: String,
@@ -89,18 +66,6 @@ struct Pull {
 struct PullBase {
     #[serde(rename = "ref")]
     name: String,
-}
-
-#[derive(Deserialize)]
-struct PullCommit {
-    sha: Sha,
-    commit: CommitMessage,
-    parents: Vec<Object>,
-}
-
-#[derive(Deserialize)]
-struct CommitMessage {
-    message: String,
 }
 
 #[derive(Deserialize)]
@@ -136,7 +101,7 @@ fn branch(post: &Post) -> String {
 
 /// 커밋 메시지에서 파일 목록 앞까지.
 fn message_head(post: &Post) -> String {
-    format!("{}\n\nBot-Guard-Proposal: {}", post.title, post.proposal_id)
+    format!("{}\n\n{}", post.title, commit_marker(post.proposal_id))
 }
 
 const FILE_LINE: &str = "\nBot-Guard-File: ";
@@ -166,7 +131,7 @@ fn listed(paths: &[String], path: &str) -> bool {
 fn mode_ok(tree: &[TreeEntry], path: &str) -> bool {
     tree.iter().all(|entry| {
         if entry.path == path {
-            entry.mode == FILE_MODE && entry.kind == "blob"
+            entry.is_plain_file()
         } else if path
             .strip_prefix(entry.path.as_str())
             .is_some_and(|rest| rest.starts_with('/'))
@@ -196,13 +161,11 @@ impl OpenPr {
             return Err("path_not_allowed".into());
         }
 
-        let api = &self.github.api;
         let bound = &approval.bound_sha;
-        let head: Ref = api.get(&format!("/repos/{repo}/git/ref/heads/{base}"))?;
-        if head.object.sha.as_str() != bound {
+        if self.github.head(repo, base)?.as_str() != bound {
             return Err("base_moved".into());
         }
-        let tree: Tree = api.get(&format!("/repos/{repo}/git/trees/{bound}?recursive=1"))?;
+        let tree = self.github.tree(repo, bound)?;
         if tree.truncated {
             return Err("tree_too_large".into());
         }
@@ -210,37 +173,6 @@ impl OpenPr {
             return Err("path_mode".into());
         }
         Ok(())
-    }
-
-    /// 브랜치가 가리키지 않는 커밋을 만든다. 여기까지는 저장소에 보이는 변경이 없다.
-    fn commit(&self, approval: &Approval, post: &Post, changes: &Changes) -> Result<Sha, Failure> {
-        let api = &self.github.api;
-        let git = format!("/repos/{}/git", post.repo);
-        let bound = &approval.bound_sha;
-        let parent: GitCommit = api.get(&format!("{git}/commits/{bound}"))?;
-        let entries: Vec<Value> = changes
-            .files
-            .iter()
-            .map(|f| json!({ "path": f.path, "mode": FILE_MODE, "type": "blob", "content": f.content }))
-            .collect();
-        let tree: Object = api.send(
-            Method::POST,
-            &format!("{git}/trees"),
-            &json!({ "base_tree": parent.tree.sha.as_str(), "tree": entries }),
-            201,
-        )?;
-        let mut message = message_head(post);
-        for file in &changes.files {
-            message.push_str(FILE_LINE);
-            message.push_str(&file.path);
-        }
-        let commit: Object = api.send(
-            Method::POST,
-            &format!("{git}/commits"),
-            &json!({ "message": message, "tree": tree.sha.as_str(), "parents": [bound] }),
-            201,
-        )?;
-        Ok(commit.sha)
     }
 
     fn observe(&self, approval: &Approval) -> Result<Observation, String> {
@@ -272,7 +204,7 @@ impl OpenPr {
         }
 
         // 뒤에 사람이 더한 커밋은 판정에 쓰지 않는다
-        let commits: Vec<PullCommit> = api.get(&format!(
+        let commits: Vec<ListedCommit> = api.get(&format!(
             "{repos}/pulls/{}/commits?per_page=100",
             pull.number
         ))?;
@@ -296,7 +228,7 @@ impl OpenPr {
         }
         let mut files = Vec::with_capacity(paths.len());
         for path in paths {
-            let bytes = api.get_bytes(&format!("{repos}/contents/{path}?ref={sha}"), RAW)?;
+            let bytes = self.github.file(post.repo, path, sha)?;
             let Ok(content) = String::from_utf8(bytes) else {
                 return differs("changes");
             };
@@ -323,8 +255,20 @@ impl Handler for OpenPr {
         let post = read(approval).map_err(refuse)?;
         let body = post.body(approval, attachments).map_err(refuse)?;
         let changes = changes(approval, attachments).map_err(refuse)?;
+        let mut message = message_head(&post);
+        for file in &changes.files {
+            message.push_str(FILE_LINE);
+            message.push_str(&file.path);
+        }
+        let files = changes.files.iter();
         let commit = self
-            .commit(approval, &post, &changes)
+            .github
+            .commit(
+                post.repo,
+                &approval.bound_sha,
+                files.map(|f| (f.path.as_str(), f.content.as_str())),
+                &message,
+            )
             .map_err(|failure| ExecuteError::NotApplied(failure.into()))?;
 
         let api = &self.github.api;
@@ -363,6 +307,7 @@ impl Handler for OpenPr {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
     use wiremock::ResponseTemplate;
 
     use super::super::testing::{LOGIN, Mock, REPO, approval};

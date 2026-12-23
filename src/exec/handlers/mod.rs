@@ -4,6 +4,7 @@ mod create_issue;
 pub(crate) mod github;
 mod mute_alert;
 mod open_pr;
+mod promote_deploy;
 #[cfg(test)]
 pub(super) mod testing;
 
@@ -14,9 +15,10 @@ use create_issue::CreateIssue;
 use github::GitHub;
 use mute_alert::MuteAlert;
 use open_pr::OpenPr;
+use promote_deploy::PromoteDeploy;
 
 /// 구현한 핸들러 이름. handlers.txt와 같다.
-pub const NAMES: &[&str] = &["create_issue", "mute_alert", "open_pr"];
+pub const NAMES: &[&str] = &["create_issue", "mute_alert", "open_pr", "promote_deploy"];
 
 /// 설정이 있는 핸들러만 만든다.
 pub fn build(cfg: &ExecConfig, now: &Now) -> Vec<(&'static str, Box<dyn Handler>)> {
@@ -36,6 +38,15 @@ pub fn build(cfg: &ExecConfig, now: &Now) -> Vec<(&'static str, Box<dyn Handler>
                 allowed: cfg.open_pr.clone(),
             }),
         ));
+        if let Some(promote) = &cfg.promote {
+            handlers.push((
+                "promote_deploy",
+                Box::new(PromoteDeploy {
+                    github: GitHub::new(github),
+                    config: promote.clone(),
+                }),
+            ));
+        }
     }
     handlers
 }
@@ -110,6 +121,9 @@ mod tests {
 
         cfg.github = github;
         cfg.alertmanager = None;
+        assert_eq!(names(&cfg), ["create_issue", "open_pr", "promote_deploy"]);
+
+        cfg.promote = None;
         assert_eq!(names(&cfg), ["create_issue", "open_pr"]);
 
         cfg.github = None;
