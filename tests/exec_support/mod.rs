@@ -1,7 +1,7 @@
 //! 실행기 통합 테스트 도우미. 시험용 핸들러는 호출과 되읽기를 파일에 적어 프로세스가 죽어도 남긴다.
 #![allow(dead_code)]
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,8 +11,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use bot_guard::approval::{ActionDefs, Approval, card_canonical};
 use bot_guard::config::{ApprovalConfig, GuardConfig};
 use bot_guard::exec::handlers::{ExecuteError, Handler, Observation, Resolver};
-use bot_guard::exec::{Attachments, Executor, Notifier, Row, create_store};
+use bot_guard::exec::{AttachmentSource, Attachments, Executor, Notifier, Row, create_store};
 use ed25519_dalek::SigningKey;
+use sha2::{Digest, Sha256};
 
 use crate::common;
 
@@ -55,6 +56,58 @@ pub fn sealed(defs: &ActionDefs, mut payload: serde_json::Value) -> Vec<u8> {
         .unwrap();
     payload["card_sha256"] = common::card_sha256(&card_canonical(&approval, def).unwrap()).into();
     common::sign(payload.to_string().as_bytes())
+}
+
+/// 승인 문서의 `attachments` 값. 해시와 크기는 내용에서 계산한다.
+pub fn declared(files: &[(&str, &[u8])]) -> serde_json::Value {
+    files
+        .iter()
+        .map(|(name, bytes)| {
+            let hash: String = Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            serde_json::json!({ "name": name, "sha256": hash, "size": bytes.len() })
+        })
+        .collect()
+}
+
+/// `files`를 첨부로 적은 봉투. 나머지 값은 `envelope("p-1", 'a')`와 같다.
+pub fn envelope_with(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut payload: serde_json::Value =
+        serde_json::from_str(&payload("p-1", 'a', APPROVED_AT)).unwrap();
+    payload["attachments"] = declared(files);
+    sealed(&common::vector_defs(), payload)
+}
+
+/// 메모리에 있는 첨부. 이름마다 여는 차례대로 다른 내용을 줄 수 있고 마지막 내용은 되풀이한다.
+#[derive(Default)]
+pub struct Files {
+    items: Vec<(&'static str, Vec<&'static [u8]>)>,
+    pub opened: Mutex<Vec<String>>,
+}
+
+impl Files {
+    pub fn new(items: &[(&'static str, &[&'static [u8]])]) -> Files {
+        Files {
+            items: items.iter().map(|(n, c)| (*n, c.to_vec())).collect(),
+            opened: Mutex::default(),
+        }
+    }
+}
+
+impl AttachmentSource for Files {
+    fn names(&self) -> Vec<String> {
+        self.items.iter().map(|(n, _)| (*n).to_owned()).collect()
+    }
+
+    fn open(&self, name: &str) -> std::io::Result<Box<dyn Read + '_>> {
+        let mut opened = self.opened.lock().unwrap();
+        let turn = opened.iter().filter(|n| *n == name).count();
+        opened.push(name.to_owned());
+        let (_, contents) = self.items.iter().find(|(n, _)| *n == name).unwrap();
+        Ok(Box::new(contents[turn.min(contents.len() - 1)]))
+    }
 }
 
 pub fn nonce(c: char) -> String {
@@ -150,6 +203,8 @@ pub struct Fake {
     pub allow: Arc<AtomicBool>,
     pub has_reader: Arc<AtomicBool>,
     pub notify_fails: Arc<AtomicBool>,
+    /// `check`와 `execute`가 받은 `body.md`.
+    pub bodies: Arc<Mutex<Vec<Option<Vec<u8>>>>>,
 }
 
 impl Fake {
@@ -161,6 +216,7 @@ impl Fake {
             allow: Arc::new(AtomicBool::new(true)),
             has_reader: Arc::new(AtomicBool::new(true)),
             notify_fails: Arc::default(),
+            bodies: Arc::default(),
         }
     }
 
@@ -188,6 +244,11 @@ impl Fake {
         change(&mut self.script.lock().unwrap());
     }
 
+    fn keep_body(&self, attachments: &Attachments) {
+        let body = attachments.get("body.md").map(<[u8]>::to_vec);
+        self.bodies.lock().unwrap().push(body);
+    }
+
     fn crash_at(&self, point: Crash) {
         if self.script.lock().unwrap().crash == Some(point) {
             std::process::abort();
@@ -196,7 +257,8 @@ impl Fake {
 }
 
 impl Handler for Fake {
-    fn check(&self, _: &Approval, _: &Attachments) -> Result<(), String> {
+    fn check(&self, _: &Approval, attachments: &Attachments) -> Result<(), String> {
+        self.keep_body(attachments);
         self.crash_at(Crash::InCheck);
         let script = self.script.lock().unwrap();
         if let Some(hook) = &script.in_check {
@@ -208,7 +270,8 @@ impl Handler for Fake {
         }
     }
 
-    fn execute(&self, approval: &Approval, _: &Attachments) -> Result<(), ExecuteError> {
+    fn execute(&self, approval: &Approval, attachments: &Attachments) -> Result<(), ExecuteError> {
+        self.keep_body(attachments);
         self.crash_at(Crash::BeforeEffect);
         let (error, panics) = {
             let script = self.script.lock().unwrap();
