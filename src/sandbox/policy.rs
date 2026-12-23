@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use super::Refusal;
+use super::{Refusal, srt};
 
 pub const MAX_POLICY_BYTES: usize = 65536;
 
@@ -298,8 +298,12 @@ impl Policy {
             .map_err(|e| Refusal::new("policy_unreadable", e.to_string()))?;
         let launcher = std::fs::canonicalize(host.launcher)
             .map_err(|e| Refusal::new("launch_io", format!("실행 파일 경로: {e}")))?;
+        let dependencies = match self.kind {
+            BackendKind::Srt => srt::dependency_paths(&package_dir)?,
+        };
         let protected: Vec<&Path> = [&policy_file, &launcher, &package_dir, &node]
             .into_iter()
+            .chain(&dependencies)
             .chain(&path)
             .chain(&system)
             .map(PathBuf::as_path)
@@ -982,6 +986,131 @@ mod tests {
         // 링크를 따라간 결과로 비교한다
         symlink(f.root.join("conf"), f.root.join("conf-link")).unwrap();
         assert_eq!(refused(f.resolve(&[], &["conf-link"])), "path_overlap");
+    }
+
+    /// `srt/node_modules`에 srt를 설치하고 그 옆과 위에 의존 패키지를 둔 배치.
+    fn installed(name: &str) -> Fixture {
+        let f = Fixture::new(name);
+        for dir in [
+            "app/srt/node_modules/@anthropic-ai/sandbox-runtime/dist",
+            "app/srt/node_modules/zod/v3",
+            "app/srt/node_modules/@pondwader/socks5-server",
+            "app/srt/work",
+            "app/node_modules/commander",
+        ] {
+            std::fs::create_dir_all(f.root.join(dir)).unwrap();
+        }
+        f
+    }
+
+    fn resolve_installed(f: &Fixture, write: &str) -> Result<Resolved, Refusal> {
+        let mut policy = f.policy(&[], &[write], &["/usr/bin"]);
+        policy.package_dir = f.at("app/srt/node_modules/@anthropic-ai/sandbox-runtime");
+        f.resolve_with(policy, write, Some("home"), Some("v"))
+    }
+
+    #[test]
+    fn write_cannot_cover_hoisted_dependencies() {
+        let f = installed("hoisted");
+        resolve_installed(&f, "app/srt/work").unwrap();
+        for write in [
+            "app/srt/node_modules",
+            "app/srt/node_modules/zod",
+            "app/srt/node_modules/zod/v3",
+            "app/srt/node_modules/@pondwader",
+            "app/srt/node_modules/@pondwader/socks5-server",
+            "app/node_modules",
+            "app/node_modules/commander",
+        ] {
+            assert_eq!(
+                refused(resolve_installed(&f, write)),
+                "path_overlap",
+                "{write}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_cannot_cover_linked_dependencies() {
+        let f = installed("linked");
+        for dir in [
+            "store/a/node_modules/forge",
+            "store/a/node_modules/plain",
+            "store/b/util",
+            "store/c/scoped",
+            "store/d/scope/pkg",
+            "store/e/modules",
+            "store/unused",
+        ] {
+            std::fs::create_dir_all(f.root.join(dir)).unwrap();
+        }
+        let modules = "app/srt/node_modules";
+        for (target, link) in [
+            ("store/a/node_modules/forge", format!("{modules}/forge")),
+            // 링크가 가리키는 패키지의 의존 패키지도 링크다
+            ("store/b/util", "store/a/node_modules/util".into()),
+            ("store/c/scoped", format!("{modules}/@pondwader/scoped")),
+            ("store/d/scope", format!("{modules}/@linked")),
+            // node_modules 자체가 링크다
+            (
+                "store/e/modules",
+                format!("{modules}/@anthropic-ai/sandbox-runtime/node_modules"),
+            ),
+            // 서로 가리켜도 끝난다
+            ("store/a/node_modules", "store/b/util/node_modules".into()),
+        ] {
+            symlink(f.root.join(target), f.root.join(link)).unwrap();
+        }
+        resolve_installed(&f, "store/unused").unwrap();
+        for write in [
+            "store/a",
+            "store/a/node_modules/forge",
+            "store/a/node_modules/plain",
+            "store/b",
+            "store/b/util",
+            "store/c",
+            "store/d/scope",
+            "store/e",
+        ] {
+            assert_eq!(
+                refused(resolve_installed(&f, write)),
+                "path_overlap",
+                "{write}"
+            );
+        }
+    }
+
+    #[test]
+    fn unreadable_dependencies_are_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let f = installed("dangling");
+        for link in [
+            "app/srt/node_modules/dangling",
+            "app/srt/node_modules/@pondwader/dangling",
+            "app/srt/node_modules/zod/node_modules",
+        ] {
+            symlink(f.root.join("app/srt/work/later"), f.root.join(link)).unwrap();
+            assert_eq!(
+                refused(resolve_installed(&f, "app/srt/work")),
+                "backend_missing",
+                "{link}"
+            );
+            std::fs::remove_file(f.root.join(link)).unwrap();
+        }
+        resolve_installed(&f, "app/srt/work").unwrap();
+
+        // 목록을 읽지 못하는 node_modules, 안을 볼 수 없는 패키지
+        for (dir, mode) in [("app/node_modules", 0o300), ("app/srt/node_modules/zod", 0)] {
+            let dir = f.root.join(dir);
+            let chmod = |mode| {
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            chmod(mode);
+            let result = resolve_installed(&f, "app/srt/work");
+            chmod(0o700);
+            assert_eq!(refused(result), "backend_missing", "{}", dir.display());
+        }
     }
 
     #[test]
