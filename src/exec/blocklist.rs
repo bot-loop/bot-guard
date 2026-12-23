@@ -347,9 +347,11 @@ mod tests {
         assert_eq!(dir.list().add(&new, NOW), Ok(()));
         let want = r#"{"version":1,"entries":[{"cidr":"198.51.100.7/32","expires_at":1800003600,"proposal_id":"prop-0001"}]}"#;
         assert_eq!(dir.text(), want);
-        let mode = fs::metadata(dir.path()).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o640);
         assert_eq!(dir.files(), ["list.json", "list.json.lock"]);
+        for (name, want) in [("list.json", 0o640), ("list.json.lock", 0o600)] {
+            let mode = fs::metadata(dir.0.join(name)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, want, "{name}");
+        }
         assert_eq!(dir.list().list(), Ok(vec![new]));
     }
 
@@ -521,6 +523,14 @@ mod tests {
         fs::remove_file(dir.path()).unwrap();
         fs::create_dir(dir.path()).unwrap();
         assert_eq!(dir.list().list(), Err(BlocklistError::Io));
+
+        fs::remove_dir(dir.path()).unwrap();
+        dir.write(EMPTY);
+        let elsewhere = dir.0.join("elsewhere");
+        symlink(&elsewhere, dir.0.join("list.json.lock")).unwrap();
+        assert_eq!(dir.list().add(&new, NOW), not_applied("blocklist_io"));
+        assert!(!elsewhere.exists());
+        assert_eq!(dir.text(), EMPTY);
     }
 
     #[test]

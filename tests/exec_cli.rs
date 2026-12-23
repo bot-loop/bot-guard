@@ -801,5 +801,17 @@ fn cleanup_startup_refusals() {
     assert_eq!(code(&output), 1);
     assert!(stderr(&output).contains("reason=blocklist_missing"));
     assert_eq!(records(&output)[0]["bot.execution_status"], "failure");
-    assert!(!setup.path("edge-1.json").exists());
+    let list = setup.path("edge-1.json");
+    assert!(!list.exists());
+    // FIFO를 열다 멈추지 않는다
+    assert!(
+        Command::new("mkfifo")
+            .arg(&list)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = setup.exec(CLEANUP);
+    assert_eq!(code(&output), 1);
+    assert!(stderr(&output).contains("reason=blocklist_io"));
 }

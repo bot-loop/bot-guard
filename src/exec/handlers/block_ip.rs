@@ -445,7 +445,8 @@ mod tests {
     fn active_overlap_is_refused() {
         let fake = Fake::default();
         let handler = handler(&fake, APPROVED_AT);
-        for cidr in ["198.51.100.0/24", CIDR] {
+        // 해석하지 못한 항목은 겹치는 것으로 본다
+        for cidr in ["198.51.100.0/24", CIDR, "x"] {
             let active = BlockEntry {
                 cidr: cidr.into(),
                 expires_at: APPROVED_AT + 1,
@@ -537,6 +538,15 @@ mod tests {
         let unreadable = undetermined("blocklist_unreadable");
         assert_eq!(handler.readback(&block()), unreadable);
         assert_eq!(fake.lists(), 3);
+    }
+
+    #[test]
+    fn readback_waits_between_attempts() {
+        let mut handler = handler(&Fake::default(), APPROVED_AT);
+        handler.readback_interval = Duration::from_millis(20);
+        let start = std::time::Instant::now();
+        assert_eq!(handler.readback(&block()), Observation::Absent);
+        assert!(start.elapsed() >= Duration::from_millis(40));
     }
 
     #[test]
