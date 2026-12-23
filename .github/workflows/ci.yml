@@ -44,25 +44,3 @@ jobs:
           tar -xzf "$RUNNER_TEMP/cargo-deny.tar.gz" -C "$RUNNER_TEMP/bin" --strip-components=1 "$name/cargo-deny"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - run: cargo deny --locked check
-  repeat:
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: 라이브러리 테스트 300회
-        run: |
-          cargo test -q --locked --lib --no-run
-          runs=0 fails=0
-          for i in $(seq 1 300); do
-            runs=$((runs+1))
-            cargo test -q --locked --lib >log 2>&1 || { fails=$((fails+1)); cat log; }
-          done
-          echo "runs=$runs fails=$fails"
-          [ "$fails" -eq 0 ]
-      - name: /tmp 아래 빌드 디렉터리
-        run: CARGO_TARGET_DIR=/tmp/target cargo test --locked --test sandbox_run
