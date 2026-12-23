@@ -3,6 +3,7 @@
 
 mod allow;
 mod attachments;
+mod blocklist;
 pub mod cli;
 pub mod handlers;
 mod http;

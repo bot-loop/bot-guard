@@ -1,5 +1,6 @@
 //! 액션별 확인, 호출, 되읽기. 계약은 `docs/design/v0.1-executor.md`.
 
+mod block_ip;
 mod create_issue;
 pub(crate) mod github;
 mod mute_alert;
@@ -11,6 +12,7 @@ pub(super) mod testing;
 use super::{Attachments, Now};
 use crate::approval::Approval;
 use crate::config::ExecConfig;
+use block_ip::BlockIp;
 use create_issue::CreateIssue;
 use github::GitHub;
 use mute_alert::MuteAlert;
@@ -18,11 +20,20 @@ use open_pr::OpenPr;
 use promote_deploy::PromoteDeploy;
 
 /// 구현한 핸들러 이름. handlers.txt와 같다.
-pub const NAMES: &[&str] = &["create_issue", "mute_alert", "open_pr", "promote_deploy"];
+pub const NAMES: &[&str] = &[
+    "block_ip",
+    "create_issue",
+    "mute_alert",
+    "open_pr",
+    "promote_deploy",
+];
 
 /// 설정이 있는 핸들러만 만든다.
 pub fn build(cfg: &ExecConfig, now: &Now) -> Vec<(&'static str, Box<dyn Handler>)> {
     let mut handlers: Vec<(&'static str, Box<dyn Handler>)> = Vec::new();
+    if let Some(block_ip) = &cfg.block_ip {
+        handlers.push(("block_ip", Box::new(BlockIp::new(block_ip, now))));
+    }
     if let Some(github) = &cfg.github {
         handlers.push(("create_issue", Box::new(CreateIssue(GitHub::new(github)))));
     }
@@ -117,16 +128,22 @@ mod tests {
         assert_eq!(names(&cfg), NAMES);
 
         let github = cfg.github.take();
-        assert_eq!(names(&cfg), ["mute_alert"]);
+        assert_eq!(names(&cfg), ["block_ip", "mute_alert"]);
 
         cfg.github = github;
         cfg.alertmanager = None;
-        assert_eq!(names(&cfg), ["create_issue", "open_pr", "promote_deploy"]);
+        assert_eq!(
+            names(&cfg),
+            ["block_ip", "create_issue", "open_pr", "promote_deploy"]
+        );
 
         cfg.promote = None;
-        assert_eq!(names(&cfg), ["create_issue", "open_pr"]);
+        assert_eq!(names(&cfg), ["block_ip", "create_issue", "open_pr"]);
 
         cfg.github = None;
+        assert_eq!(names(&cfg), ["block_ip"]);
+
+        cfg.block_ip = None;
         assert!(names(&cfg).is_empty());
     }
 }
