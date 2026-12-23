@@ -43,7 +43,7 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 | `src/lib.rs` | 크레이트 루트 | 있음 |
 | `src/token.rs` | 토큰 파일 읽기. 프록시와 실행기가 함께 씀 | 있음 |
 | `src/approval/` | 승인 문서 해석과 ed25519 검증 | 있음 |
-| `src/config.rs` | `guard.toml`의 `[approval]` 절(공개 키, 승인자 수, 유효 기간)과 `[exec]` 절(허용 목록, GitHub·Alertmanager 핸들러) | 있음 |
+| `src/config.rs` | `guard.toml`의 `[approval]` 절(공개 키, 승인자 수, 유효 기간)과 `[exec]` 절(허용 목록, GitHub·Alertmanager·승격 핸들러) | 있음 |
 | `src/actions/` | 고정한 `ontology` 액션 정의 해석, 파라미터 검사, `execute` 단계 규칙, CIDR | 있음 |
 | `defs/` | 고정한 `ontology` 커밋과 거기서 만든 `actions.json` | 있음 |
 | `scripts/pins.sh` | `defs/actions.json`, `testdata/bot-record/span-keys.json` 생성과 대조(`--check`) | 있음 |
@@ -51,8 +51,8 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 | `testdata/approval/v2/vectors.json` | `bot-approval#12`와 공유하는 테스트 벡터(원본) | 있음 |
 | `src/exec/` | 승인 1회 실행 저장소, 재시작 처리, 허용 목록(`allow.rs`), 공통 기록(`record.rs`), HTTP 클라이언트와 오류 분류(`http.rs`), 첨부 확인(`attachments.rs`), `bot-guard exec` 명령(`cli.rs`) | 있음 |
 | `migrations/` | 실행 저장소 SQLite 스키마 | 있음 |
-| `src/exec/handlers/` | 핸들러 trait, 이슈 생성(`create_issue.rs`), PR 열기(`open_pr.rs`), 알림 음소거(`mute_alert.rs`). 이름 목록은 `handlers.txt` | 있음 |
-| `src/exec/handlers/` | promote, IP 차단 핸들러 | 계획 |
+| `src/exec/handlers/` | 핸들러 trait, 이슈 생성(`create_issue.rs`), PR 열기(`open_pr.rs`), 알림 음소거(`mute_alert.rs`), 배포 승격(`promote_deploy.rs`). 이름 목록은 `handlers.txt` | 있음 |
+| `src/exec/handlers/` | IP 차단 핸들러 | 계획 |
 | `src/sandbox/`, `src/main.rs` | `bot-guard run`, 정책 해석과 검사, srt 백엔드 | 있음 |
 | `testdata/sandbox/` | 정책 예시, 테스트용 가짜 srt | 있음 |
 | `scripts/sandbox-escape.sh` | srt를 직접 부르는 탈출 시험 | 있음 |
@@ -515,7 +515,7 @@ paths = ["docs/", "README.md"]
 | `open_pr` | 0~64개. `(repo, base)`가 겹치지 않음 |
 | `open_pr.paths` | 1~64개. `/`로 끝나면 그 아래 전부, 아니면 파일 하나 |
 
-- `exec.github`가 없으면 두 핸들러를 만들지 않음. 허용 목록에 적은 액션의 핸들러가 없으면 `handler_missing`
+- `exec.github`가 없으면 두 핸들러와 「승격 핸들러」를 만들지 않음. 허용 목록에 적은 액션의 핸들러가 없으면 `handler_missing`
 - `open_pr`이 바꾸는 경로는 `[A-Za-z0-9._/-]` 255바이트 이하. `.`으로 시작하는 조각(`.github/` 등)과 `CODEOWNERS`는 `paths`와 관계없이 거부
 - `changes` 첨부는 공백 없는 `{"files":[{"path":"...","content":"..."}]}`. 파일 1~20개를 경로 순으로 적고 내용은 파일 전체. 삭제, 이름 바꾸기, 실행 권한, 심볼릭 링크는 표현할 수 없음
 - 두 핸들러는 본문 끝에 `<!-- bot-guard proposal_id=<값> -->`를 붙이고 되읽을 때 이 표식으로 찾음. 작성자, 제목, 본문 해시(이슈는 라벨, PR은 기준 브랜치와 첫 커밋의 파일 내용까지)가 승인 내용과 다르면 실패로 기록함
@@ -527,8 +527,45 @@ paths = ["docs/", "README.md"]
 |---|---|
 | `create_issue` | Issues 쓰기 |
 | `open_pr` | Contents 쓰기, Pull requests 쓰기 |
+| `promote_deploy` | 설정 저장소의 Contents 쓰기 |
 
-- 코드에는 PR을 합치거나 기존 브랜치를 고치는 호출이 없음. Contents 쓰기 토큰 자체는 [PR을 합칠 수 있으므로](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens) 대상 저장소의 ruleset(기본 브랜치 직접 push 금지, 리뷰 필수, 봇 계정 예외 없음)이 필요함(#9)
+- 코드에는 PR을 합치는 호출이 없음. 기존 브랜치를 옮기는 호출은 `promote_deploy`가 `exec.promote`의 브랜치에 하는 것 하나이고 `force: false`로만 보냄. Contents 쓰기 토큰 자체는 [PR을 합칠 수 있으므로](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens) 대상 저장소의 ruleset(기본 브랜치 직접 push 금지, 리뷰 필수, 봇 계정 예외 없음)이 필요함(#9)
+
+### 승격 핸들러
+
+`promote_deploy`는 설정 저장소의 허용한 파일에서 이미지 digest 한 줄만 바꾼 커밋을 브랜치에 올리고 다시 읽어 확인한다. 계약은 `docs/design/v0.1-executor.md`의 #8 절.
+
+```toml
+[exec.promote]
+repo = "example-org/example-config"
+branch = "main"
+
+[[exec.promote.files]]
+service = "service:checkout"
+env = "prod"
+path = "apps/checkout/prod/kustomization.yaml"
+line_prefix = "    digest: sha256:"
+```
+
+| 키 | 규칙 |
+|---|---|
+| `promote.repo`, `promote.branch` | 설정 저장소와 배포가 읽는 브랜치. 주소, 계정, 토큰은 `exec.github`의 것을 씀 |
+| `promote.files` | 1~256개. `(service, env)`가 겹치지 않음 |
+| `files.service`, `files.env` | 승인의 `service`, `to_env`와 같은 값. 각 1~1024바이트, 제어 문자 없음 |
+| `files.path` | `open_pr`이 바꾸는 경로와 같은 규칙. 승인한 커밋에서 262144바이트 이하 UTF-8인 일반 파일 |
+| `files.line_prefix` | 1~200바이트, 제어 문자 없음. 앞 빈칸까지 적음 |
+
+- 고치는 줄은 `line_prefix` 뒤에 소문자 16진 64자만 있는 줄. 파일에 하나만 있어야 하고 YAML로 해석하지 않음. 줄 끝 문자와 나머지 바이트는 그대로 둠
+- 승인의 `bound_sha`는 설정 저장소 브랜치의 head. 실행 직전의 head가 다르면 `head_moved`로 멈춤. 새 커밋의 부모도 `bound_sha`라 확인한 뒤에 다른 커밋이 올라가면 GitHub가 갱신을 거부하고 실패로 기록함
+- 커밋 메시지에 `Bot-Guard-Proposal: <proposal_id>`와 배포 노트의 SHA-256을 적음. 노트의 내용은 옮기지 않음
+- 되읽을 때 메시지의 표식으로 커밋을 찾고 부모, 바뀐 파일과 줄 수, digest를 승인 내용과 비교함. 다르면 실패로 기록하고 커밋은 남음. 사람이 되돌림
+- 성공은 설정 커밋까지임. 배포가 끝났는지는 보지 않음
+
+설정 저장소의 전제:
+
+- 토큰의 계정이 그 브랜치에 바로 push할 수 있음. 리뷰 필수 규칙이 있으면 이 계정만 예외로 둠
+- force push 금지. 브랜치를 뒤로 돌리면 되돌린 커밋이 승격 커밋과 함께 다시 들어갈 수 있음
+- `unknown`인 승격이 남아 있는 동안 `exec.promote`의 `repo`, `branch`, `path`, `line_prefix`를 바꾸지 않음. 되읽기가 지금 설정의 자리를 봄
 
 ### 음소거 핸들러
 
@@ -702,6 +739,9 @@ CI의 `deny` job이 cargo-deny 0.22.3으로 `deny.toml`을 검사한다. 실행 
 - 승인 1회 실행과 재시작 처리는 macOS에서 시험용 핸들러로 확인했다. 프로세스를 `abort`로 죽인 뒤 다시 여는 시험이며, 전원 차단 뒤 커밋이 남는지는 확인하지 못했다(SQLite의 `synchronous=EXTRA`, `fullfsync` 문서에 기댐)
 - GitHub 핸들러는 127.0.0.1의 mock 서버로만 확인했다. 실제 토큰으로 이슈와 PR을 만드는 것, GitHub의 읽기 지연에 `settle_secs`(이슈 120초, PR 300초)가 맞는지는 확인하지 못했다(#9의 토큰이 필요함)
 - GitHub가 이슈와 PR 본문을 바이트 그대로 돌려주는지 확인하지 못했다. 다르면 정상 실행이 `readback_mismatch`(`body`)가 된다. 제목과 본문 길이의 실제 상한도 확인하지 못했다. 넘으면 422라 적용되지 않은 것으로 기록한다
+- 승격 핸들러는 mock 서버와, macOS에서 실제 git 저장소를 읽고 쓰는 127.0.0.1의 가짜 GitHub로 확인했다. 뒤쪽은 `bot-guard exec run`으로 정상 승격과 확인 뒤에 다른 커밋이 올라간 경우를 돌렸다. 실제 GitHub가 동시 갱신에 422로 답하는지, 봇 계정이 설정 저장소의 브랜치에 쓸 수 있는지, `settle_secs`(300초)가 맞는지는 확인하지 못했다(#9의 토큰과 ruleset이 필요함)
+- 승격 커밋을 찾을 때 GitHub의 경로별 커밋 목록을 쓴다. 되읽기 전에 같은 파일의 충돌을 다른 쪽 내용으로 합친 병합이 들어오면 이 커밋이 목록에서 빠질 수 있다. 실제 GitHub의 동작은 확인하지 못했다
+- 배포 도구가 정해지지 않아 승격 뒤의 동기화 상태와 실행 중 digest는 확인하지 않는다
 - 음소거 핸들러는 mock 서버와 macOS에 띄운 Alertmanager 0.35.1 한 대(127.0.0.1, 인증 없음)로 확인했다. `endsAt`은 같은 시각으로, `comment`의 줄바꿈은 그대로 돌아왔다. 토큰을 쓰는 원격 Alertmanager, 여러 대로 띄웠을 때 넣은 곳과 읽은 곳의 지연에 `settle_secs`(60초)가 맞는지, 실제 알림이 음소거되는지는 확인하지 못했다
 - 음소거 핸들러는 매처가 `alert` 객체와 같은 규칙인지 보지 않는다. 제안과 서명 단계의 규칙이 맡는다
 - 게이트웨이 되읽기는 확인하지 못했다. 핸들러 이슈에서 정한다
