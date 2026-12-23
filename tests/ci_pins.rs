@@ -61,7 +61,9 @@ fn cargo_deny_runs_on_schedule() {
             && text.contains("- cron:")
             && text.contains("run: cargo deny --locked check\n")
             // 조건이 붙으면 예약 실행에서 건너뛸 수 있다
-            && !text.lines().any(|line| line.trim_start().starts_with("if:"))
+            && !text.lines().any(|line| {
+                line.trim_start_matches([' ', '-']).starts_with("if:")
+            })
     });
     assert!(scheduled);
 }
