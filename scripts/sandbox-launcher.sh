@@ -1,5 +1,5 @@
 #!/bin/sh
-# 실제 srt로 `bot-guard run`의 격리를 확인한다 (bot-guard #11, #12, #13, #14)
+# 실제 srt로 `bot-guard run`의 격리를 확인한다 (bot-guard #11, #12, #13, #14, #49)
 # 사용: SRT_PKG=<srt 패키지 디렉터리> NODE_BIN=<node> BOT_GUARD=<실행 파일> scripts/sandbox-launcher.sh
 # 가짜 토큰·가짜 환경 변수만 쓰고, 만든 파일은 끝나면 지운다.
 set -u
@@ -279,6 +279,14 @@ run_with github true >/dev/null
 status_code=$?
 refused=$(tail -n 1 "$ROOT/err" | sed -n 's/^bot-guard: refused: \([a-z_]*\):.*/\1/p')
 check "github.com 정책" "125 policy_domain" "$status_code $refused"
+
+# npm이 srt 옆에 올려 설치한 의존 패키지. srt와 함께 샌드박스 밖에서 실행된다
+hoisted=$(dirname "$(dirname "$SRT_PKG")")/zod
+sed "s|^write = .*|write = [\"$hoisted\"]|" "$ROOT/policy.toml" > "$ROOT/hoisted.toml"
+run_with hoisted true >/dev/null
+status_code=$?
+refused=$(tail -n 1 "$ROOT/err" | sed -n 's/^bot-guard: refused: \([a-z_]*\):.*/\1/p')
+check "write에 srt의 의존 패키지" "125 path_overlap" "$status_code $refused"
 
 out=$(run /usr/bin/env)
 record=$(grep '^bot-guard: run: ' "$ROOT/err" | head -n 1)
