@@ -43,7 +43,7 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 | `src/lib.rs` | 크레이트 루트 | 있음 |
 | `src/token.rs` | 토큰 파일 읽기. 프록시와 실행기가 함께 씀 | 있음 |
 | `src/approval/` | 승인 문서 해석과 ed25519 검증 | 있음 |
-| `src/config.rs` | `guard.toml`의 `[approval]` 절(공개 키, 승인자 수, 유효 기간)과 `[exec]` 절(허용 목록, GitHub 핸들러) | 있음 |
+| `src/config.rs` | `guard.toml`의 `[approval]` 절(공개 키, 승인자 수, 유효 기간)과 `[exec]` 절(허용 목록, GitHub·Alertmanager 핸들러) | 있음 |
 | `src/actions/` | 고정한 `ontology` 액션 정의 해석, 파라미터 검사, `execute` 단계 규칙, CIDR | 있음 |
 | `defs/` | 고정한 `ontology` 커밋과 거기서 만든 `actions.json` | 있음 |
 | `scripts/pins.sh` | `defs/actions.json`, `testdata/bot-record/span-keys.json` 생성과 대조(`--check`) | 있음 |
@@ -51,8 +51,8 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 | `testdata/approval/v2/vectors.json` | `bot-approval#12`와 공유하는 테스트 벡터(원본) | 있음 |
 | `src/exec/` | 승인 1회 실행 저장소, 재시작 처리, 허용 목록(`allow.rs`), 공통 기록(`record.rs`), HTTP 클라이언트와 오류 분류(`http.rs`), 첨부 확인(`attachments.rs`), `bot-guard exec` 명령(`cli.rs`) | 있음 |
 | `migrations/` | 실행 저장소 SQLite 스키마 | 있음 |
-| `src/exec/handlers/` | 핸들러 trait, 이슈 생성(`create_issue.rs`), PR 열기(`open_pr.rs`). 이름 목록은 `handlers.txt` | 있음 |
-| `src/exec/handlers/` | promote, 음소거, IP 차단 핸들러 | 계획 |
+| `src/exec/handlers/` | 핸들러 trait, 이슈 생성(`create_issue.rs`), PR 열기(`open_pr.rs`), 알림 음소거(`mute_alert.rs`). 이름 목록은 `handlers.txt` | 있음 |
+| `src/exec/handlers/` | promote, IP 차단 핸들러 | 계획 |
 | `src/sandbox/`, `src/main.rs` | `bot-guard run`, 정책 해석과 검사, srt 백엔드 | 있음 |
 | `testdata/sandbox/` | 정책 예시, 테스트용 가짜 srt | 있음 |
 | `scripts/sandbox-escape.sh` | srt를 직접 부르는 탈출 시험 | 있음 |
@@ -530,6 +530,30 @@ paths = ["docs/", "README.md"]
 
 - 코드에는 PR을 합치거나 기존 브랜치를 고치는 호출이 없음. Contents 쓰기 토큰 자체는 [PR을 합칠 수 있으므로](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens) 대상 저장소의 ruleset(기본 브랜치 직접 push 금지, 리뷰 필수, 봇 계정 예외 없음)이 필요함(#9)
 
+### 음소거 핸들러
+
+`mute_alert`는 Alertmanager에 만료가 있는 음소거를 넣고 목록에서 다시 찾아 확인한다. 계약은 `docs/design/v0.1-executor.md`의 #26 절.
+
+```toml
+[exec.alertmanager]
+base_url = "https://alerts.example.com"
+auth = "token_file"
+token_file = "/run/bot-guard/alertmanager-token"
+```
+
+| 키 | 규칙 |
+|---|---|
+| `alertmanager.base_url` | `https://<호스트>[:포트]` 또는 `http://127.0.0.1:<포트>` |
+| `alertmanager.auth` | `token_file` 또는 `none`. `none`은 `http://127.0.0.1:<포트>`일 때만 |
+| `alertmanager.token_file` | 절대 경로. `auth = "none"`이면 적지 않음. 파일 규칙은 `github.token_file`과 같음 |
+
+- `matchers` 요소는 `<라벨>=<값>`. 라벨은 `[a-zA-Z_][a-zA-Z0-9_]*` 128자 이하이고 겹치지 않음. 값은 첫 `=` 뒤의 전부이고 따옴표도 값의 일부로 봄
+- `alertname` 매처가 꼭 있어야 함. `=~`, `!=`, `!~`와 빈 값은 거부. `=` 바로 뒤가 `~`인 값도 정규식으로 보고 거부
+- 끝 시각은 승인 시각에 `duration`을 더한 값. 실행이 늦으면 음소거가 그만큼 짧아지고, 남은 시간이 60초보다 짧으면 넣지 않음. `duration`은 정의와 별도로 604800초(7일)까지
+- 음소거의 `comment` 마지막 줄에 `bot-guard proposal_id=<값>`을 적고 되읽을 때 이 줄로 찾음. 매처, 끝 시각이 승인 내용과 다르거나 끝 시각 전에 만료됐으면 실패로 기록함
+- 되읽기가 다르다고 판정해도 넣은 음소거는 남음. 사람이 만료시키거나 끝 시각에 Alertmanager가 만료시킴
+- 끝 시각이 지난 뒤 목록에 없으면 적용 여부를 정하지 않고 `unknown`으로 둠. Alertmanager가 만료된 음소거를 보관 기간 뒤에 지우기 때문
+
 ### 첨부
 
 허용 목록을 지난 승인은 선점하기 전에 첨부를 승인 문서의 이름, 크기, SHA-256과 비교한다. 계약은 `docs/design/v0.1-executor.md`의 #25 절.
@@ -584,10 +608,10 @@ bot-guard exec reconcile --config <guard.toml> --store <DB 경로>
 
 - 옵션은 적은 순서만 받음. `-`는 표준 입력이고 전체에서 한 번만 쓸 수 있음. 파일은 일반 파일만 받음
 - 설정 파일은 65536바이트 이하. 토큰을 받는 옵션과 환경 변수는 없음
-- `run`과 `reconcile`은 시작할 때 설정에 있는 토큰 파일을 모두 읽어 보고 하나라도 틀리면 거부함
+- `run`과 `reconcile`은 시작할 때 `exec.github`의 토큰 파일을 읽어 보고 틀리면 거부함. `exec.alertmanager`의 토큰 파일은 아직 여기서 보지 않고 음소거를 호출할 때 읽음. 읽지 못하면 요청 없이 `failed`가 됨
 - `init` 직후에는 만든 시각에서 `clock_skew_secs`가 지나기 전에 승인된 건을 `predates_store`로 거부함
 - 표준 출력은 「실행 결과 공통 기록」의 JSON 줄뿐. `run`은 한 줄, `reconcile`은 이번에 확정한 미확인마다 한 줄
-- 기록 줄에 토큰이 있거나 토큰 파일을 다시 읽지 못하면 줄을 쓰지 않음
+- 기록 줄에 GitHub 토큰이 있거나 그 토큰 파일을 다시 읽지 못하면 줄을 쓰지 않음. Alertmanager 토큰은 아직 이 검사에 들어 있지 않음
 - 표준 오류는 `bot-guard: exec: ` 줄. `run`은 `nonce`, `state`, `reason`, `reconcile`은 남은 미확인마다 `nonce`, `action`, `reason`
 - 미확인 알림을 보낼 곳이 아직 없어 `reconcile`은 부를 때마다 보내지 못했다는 줄을 남김
 
@@ -678,6 +702,8 @@ CI의 `deny` job이 cargo-deny 0.22.3으로 `deny.toml`을 검사한다. 실행 
 - 승인 1회 실행과 재시작 처리는 macOS에서 시험용 핸들러로 확인했다. 프로세스를 `abort`로 죽인 뒤 다시 여는 시험이며, 전원 차단 뒤 커밋이 남는지는 확인하지 못했다(SQLite의 `synchronous=EXTRA`, `fullfsync` 문서에 기댐)
 - GitHub 핸들러는 127.0.0.1의 mock 서버로만 확인했다. 실제 토큰으로 이슈와 PR을 만드는 것, GitHub의 읽기 지연에 `settle_secs`(이슈 120초, PR 300초)가 맞는지는 확인하지 못했다(#9의 토큰이 필요함)
 - GitHub가 이슈와 PR 본문을 바이트 그대로 돌려주는지 확인하지 못했다. 다르면 정상 실행이 `readback_mismatch`(`body`)가 된다. 제목과 본문 길이의 실제 상한도 확인하지 못했다. 넘으면 422라 적용되지 않은 것으로 기록한다
+- 음소거 핸들러는 mock 서버와 macOS에 띄운 Alertmanager 0.35.1 한 대(127.0.0.1, 인증 없음)로 확인했다. `endsAt`은 같은 시각으로, `comment`의 줄바꿈은 그대로 돌아왔다. 토큰을 쓰는 원격 Alertmanager, 여러 대로 띄웠을 때 넣은 곳과 읽은 곳의 지연에 `settle_secs`(60초)가 맞는지, 실제 알림이 음소거되는지는 확인하지 못했다
+- 음소거 핸들러는 매처가 `alert` 객체와 같은 규칙인지 보지 않는다. 제안과 서명 단계의 규칙이 맡는다
 - 게이트웨이 되읽기는 확인하지 못했다. 핸들러 이슈에서 정한다
 - 허용 목록은 시험용 핸들러로 확인했다
 - 실행기 명령은 127.0.0.1의 mock 서버로 `create_issue`를 끝까지 돌려 확인했다. 승인 서비스가 봉투와 첨부를 이 명령에 넘기는 연결과 `reconcile`의 주기 실행(#2)은 아직 없다
