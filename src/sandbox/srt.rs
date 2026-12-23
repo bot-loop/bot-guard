@@ -214,6 +214,8 @@ impl Backend for Srt {
 
 #[cfg(test)]
 mod tests {
+    use std::mem::ManuallyDrop;
+
     use serde_json::{Value, json};
 
     use super::*;
@@ -234,13 +236,14 @@ mod tests {
     }
 
     fn settings(policy: &Resolved) -> Value {
-        let dirs = RunDirs {
+        // Drop이 호스트의 `/run`을 지우지 않게 한다
+        let dirs = ManuallyDrop::new(RunDirs {
             root: "/run".into(),
             tmp: "/run/tmp".into(),
             srt: "/run/srt".into(),
             settings: "/run/settings.json".into(),
             canary: "/run/canary".into(),
-        };
+        });
         serde_json::from_slice(&Srt::new(policy).settings(policy, &dirs).unwrap()).unwrap()
     }
 

@@ -124,11 +124,40 @@ fn lock_path(db: &Path) -> PathBuf {
     name.into()
 }
 
+/// 프로세스가 죽으면 풀린다. 닫기만 하면 다른 스레드가 띄우는 중인 자식이 `exec` 전까지
+/// 물려받은 디스크립터로 잠금을 쥐고 있으므로 명시적으로 푼다.
+#[derive(Debug)]
+struct Lock(File);
+
+impl Lock {
+    fn acquire(db: &Path) -> Result<Lock, StoreError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(lock_path(db))?;
+        file.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => StoreError::Locked,
+            TryLockError::Error(e) => e.into(),
+        })?;
+        Ok(Lock(file))
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // 실패해도 바로 뒤에 닫히고, 남은 잠금은 다음 실행을 거부하는 쪽이다
+        let _ = self.0.unlock();
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Store {
     conn: Connection,
-    /// 연결보다 뒤에 닫히도록 마지막에 둔다. 프로세스가 죽으면 풀린다.
-    _lock: File,
+    /// 연결보다 뒤에 풀리도록 마지막에 둔다.
+    _lock: Lock,
 }
 
 impl Store {
@@ -137,17 +166,7 @@ impl Store {
             ErrorKind::NotFound => StoreError::Missing,
             _ => e.into(),
         })?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(lock_path(&path))?;
-        lock.try_lock().map_err(|e| match e {
-            TryLockError::WouldBlock => StoreError::Locked,
-            TryLockError::Error(e) => e.into(),
-        })?;
+        let lock = Lock::acquire(&path)?;
         let conn = connect(&path)?;
         let check: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
         if check != "ok" {
@@ -457,6 +476,16 @@ mod tests {
         let dir = TempDir::new();
         assert_eq!(Store::open(&dir.db()).unwrap_err(), StoreError::Missing);
         assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+    }
+
+    /// 복제한 디스크립터는 `exec` 전의 자식이 물려받은 것과 같은 잠금을 가리킨다.
+    #[test]
+    fn dropped_store_unlocks_inherited_descriptor() {
+        let (dir, store) = store();
+        let _inherited = store._lock.0.try_clone().unwrap();
+        assert_eq!(Store::open(&dir.db()).unwrap_err(), StoreError::Locked);
+        drop(store);
+        Store::open(&dir.db()).unwrap();
     }
 
     #[test]

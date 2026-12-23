@@ -368,7 +368,13 @@ fn signal_during_probe_never_starts_command() {
 fn policy_covering_run_dir_is_refused() {
     let s = Sandbox::new("run-dir-overlap");
     s.write_policy(&s.policy().replace("read = []", "read = [\"/tmp\"]"));
-    s.assert_refused(&s.run(&["true"]), "path_overlap", 0);
+    // 빌드 디렉터리가 `/tmp` 아래이면 홈의 자격 증명 경로와 먼저 겹치므로 홈을 밖에 둔다
+    let output = s
+        .command(&["true"])
+        .env("HOME", "/nonexistent")
+        .output()
+        .unwrap();
+    s.assert_refused(&output, "path_overlap", 0);
 }
 
 /// 사전 확인 스크립트의 canary 경로에서 실행 디렉터리를 얻는다.
