@@ -397,7 +397,13 @@ pub(super) fn system_read_paths() -> impl Iterator<Item = &'static str> {
     SYSTEM_READ_PATHS
         .iter()
         .copied()
-        .filter(|p| Path::new(p).exists())
+        .filter(|p| present(Path::new(p)))
+}
+
+/// 링크는 따라가지 않는다. macOS에서 `/dev/stdin`이 가리키는 `/dev/fd/0`은 다른 프로세스가
+/// 함께 조회하면 열려 있어도 가끔 EBADF가 되어, 따라가면 허용 목록이 실행마다 달라진다.
+fn present(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
 }
 
 /// 겹침과 포함 검사에 쓰는 시스템 읽기 경로. 적힌 경로와 정규 경로를 모두 담는다.
@@ -928,6 +934,14 @@ mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.root).unwrap();
         }
+    }
+
+    #[test]
+    fn present_does_not_follow_links() {
+        let f = Fixture::new("present");
+        symlink(f.at("absent"), f.at("link")).unwrap();
+        assert!(present(Path::new(&f.at("link"))));
+        assert!(!present(Path::new(&f.at("absent"))));
     }
 
     fn refused(result: Result<Resolved, Refusal>) -> &'static str {

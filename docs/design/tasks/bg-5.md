@@ -234,7 +234,7 @@ CREATE INDEX execution_open ON execution (action, target) WHERE state IN ('start
 ### 열기 규칙
 
 1. 경로를 `canonicalize`. 없으면 `Missing`. 새 파일을 조용히 만들지 않음
-2. `<정규 경로>.lock`을 열고 `File::try_lock`. 잡혀 있으면 `Locked`. 잠금은 `Store`가 사는 동안 유지되고 프로세스가 죽으면 풀림. Unix에서는 `flock`([File::try_lock](https://doc.rust-lang.org/std/fs/struct.File.html#method.try_lock)). 잠금 파일은 지우지 않음
+2. `<정규 경로>.lock`을 열고 `File::try_lock`. 잡혀 있으면 `Locked`. 잠금은 `Store`가 사는 동안 유지되고 프로세스가 죽으면 풀림. `Store`를 버릴 때는 닫기에 맡기지 않고 `File::unlock`으로 품. 띄우는 중인 자식이 `exec` 전까지 같은 잠금을 물려받아 닫기만으로는 바로 풀리지 않기 때문(#41). Unix에서는 `flock`([File::try_lock](https://doc.rust-lang.org/std/fs/struct.File.html#method.try_lock)). 잠금 파일은 지우지 않음
 3. `PRAGMA integrity_check`가 `ok`가 아니면 `Corrupt`. `quick_check`는 UNIQUE를 확인하지 않아 쓰지 않음([PRAGMA quick_check](https://www.sqlite.org/pragma.html#pragma_quick_check))
 4. `user_version`이 1이 아니면 `UnknownSchema`. 만들다 만 파일(0)도 여기서 거부
 5. `Executor::open`은 이어서 아래 「재시작 복구」 1단계를 끝낸 뒤에만 값을 돌려줌
