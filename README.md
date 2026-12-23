@@ -43,22 +43,22 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 | `src/lib.rs` | 크레이트 루트 | 있음 |
 | `src/token.rs` | 토큰 파일 읽기. 프록시와 실행기가 함께 씀 | 있음 |
 | `src/approval/` | 승인 문서 해석과 ed25519 검증 | 있음 |
-| `src/config.rs` | `guard.toml`의 `[approval]` 절(공개 키, 승인자 수, 유효 기간)과 `[exec]` 절(허용 목록, GitHub 핸들러) | 있음 |
+| `src/config.rs` | `guard.toml`의 `[approval]` 절(공개 키, 승인자 수, 유효 기간)과 `[exec]` 절(허용 목록, GitHub·Alertmanager·승격·IP 차단 핸들러) | 있음 |
 | `src/actions/` | 고정한 `ontology` 액션 정의 해석, 파라미터 검사, `execute` 단계 규칙, CIDR | 있음 |
 | `defs/` | 고정한 `ontology` 커밋과 거기서 만든 `actions.json` | 있음 |
 | `scripts/pins.sh` | `defs/actions.json`, `testdata/bot-record/span-keys.json` 생성과 대조(`--check`) | 있음 |
 | `testdata/bot-record/` | 고정한 `bot-record` 커밋과 그 스키마의 속성 이름 | 있음 |
 | `testdata/approval/v2/vectors.json` | `bot-approval#12`와 공유하는 테스트 벡터(원본) | 있음 |
-| `src/exec/` | 승인 1회 실행 저장소, 재시작 처리, 허용 목록(`allow.rs`), 공통 기록(`record.rs`), HTTP 클라이언트와 오류 분류(`http.rs`), 첨부 확인(`attachments.rs`), `bot-guard exec` 명령(`cli.rs`) | 있음 |
+| `src/exec/` | 승인 1회 실행 저장소, 재시작 처리, 허용 목록(`allow.rs`), 공통 기록(`record.rs`), HTTP 클라이언트와 오류 분류(`http.rs`), 첨부 확인(`attachments.rs`), 차단 목록 파일(`blocklist.rs`), `bot-guard exec` 명령(`cli.rs`) | 있음 |
 | `migrations/` | 실행 저장소 SQLite 스키마 | 있음 |
-| `src/exec/handlers/` | 핸들러 trait, 이슈 생성(`create_issue.rs`), PR 열기(`open_pr.rs`). 이름 목록은 `handlers.txt` | 있음 |
-| `src/exec/handlers/` | promote, 음소거, IP 차단 핸들러 | 계획 |
+| `src/exec/handlers/` | 핸들러 trait, 이슈 생성(`create_issue.rs`), PR 열기(`open_pr.rs`), 알림 음소거(`mute_alert.rs`), 배포 승격(`promote_deploy.rs`), IP 차단(`block_ip.rs`). 이름 목록은 `handlers.txt` | 있음 |
 | `src/sandbox/`, `src/main.rs` | `bot-guard run`, 정책 해석과 검사, srt 백엔드 | 있음 |
 | `testdata/sandbox/` | 정책 예시, 테스트용 가짜 srt | 있음 |
 | `scripts/sandbox-escape.sh` | srt를 직접 부르는 탈출 시험 | 있음 |
 | `scripts/sandbox-connect.mjs` | 프록시에 호스트 바이트를 그대로 보내는 시험용 클라이언트 | 있음 |
 | `scripts/sandbox-launcher.sh` | 실제 srt로 런처의 격리 확인 | 있음 |
 | `scripts/sandbox-refused.sh` | 샌드박스를 띄울 수 없는 상태에서 런처가 거부하는지 확인 | 있음 |
+| `scripts/sandbox-filters.sh` | 실제 srt가 거는 seccomp 필터 수와, 하나만 걸렸을 때 런처가 거부하는지 확인(Linux) | 있음 |
 | `scripts/sandbox-syscall.pl` | 시스템 호출을 번호로 부르는 탈출 시험용 프로그램(Linux) | 있음 |
 | `scripts/sandbox-macos.pl` | 유닉스 소켓, UDP, DNS, 환경 변수, 새 세션 탈출 시험용 프로그램(macOS) | 있음 |
 | `src/proxy/` | 읽기 전용 도구 프록시(`bot-guard proxy`) | 있음 |
@@ -516,7 +516,7 @@ paths = ["docs/", "README.md"]
 | `open_pr` | 0~64개. `(repo, base)`가 겹치지 않음 |
 | `open_pr.paths` | 1~64개. `/`로 끝나면 그 아래 전부, 아니면 파일 하나 |
 
-- `exec.github`가 없으면 두 핸들러를 만들지 않음. 허용 목록에 적은 액션의 핸들러가 없으면 `handler_missing`
+- `exec.github`가 없으면 두 핸들러와 「승격 핸들러」를 만들지 않음. 허용 목록에 적은 액션의 핸들러가 없으면 `handler_missing`
 - `open_pr`이 바꾸는 경로는 `[A-Za-z0-9._/-]` 255바이트 이하. `.`으로 시작하는 조각(`.github/` 등)과 `CODEOWNERS`는 `paths`와 관계없이 거부
 - `changes` 첨부는 공백 없는 `{"files":[{"path":"...","content":"..."}]}`. 파일 1~20개를 경로 순으로 적고 내용은 파일 전체. 삭제, 이름 바꾸기, 실행 권한, 심볼릭 링크는 표현할 수 없음
 - 두 핸들러는 본문 끝에 `<!-- bot-guard proposal_id=<값> -->`를 붙이고 되읽을 때 이 표식으로 찾음. 작성자, 제목, 본문 해시(이슈는 라벨, PR은 기준 브랜치와 첫 커밋의 파일 내용까지)가 승인 내용과 다르면 실패로 기록함
@@ -528,8 +528,111 @@ paths = ["docs/", "README.md"]
 |---|---|
 | `create_issue` | Issues 쓰기 |
 | `open_pr` | Contents 쓰기, Pull requests 쓰기 |
+| `promote_deploy` | 설정 저장소의 Contents 쓰기 |
 
-- 코드에는 PR을 합치거나 기존 브랜치를 고치는 호출이 없음. Contents 쓰기 토큰 자체는 [PR을 합칠 수 있으므로](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens) 대상 저장소의 ruleset(기본 브랜치 직접 push 금지, 리뷰 필수, 봇 계정 예외 없음)이 필요함(#9)
+- 코드에는 PR을 합치는 호출이 없음. 기존 브랜치를 옮기는 호출은 `promote_deploy`가 `exec.promote`의 브랜치에 하는 것 하나이고 `force: false`로만 보냄. Contents 쓰기 토큰 자체는 [PR을 합칠 수 있으므로](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens) 대상 저장소의 ruleset(기본 브랜치 직접 push 금지, 리뷰 필수, 봇 계정 예외 없음)이 필요함(#9)
+
+### 승격 핸들러
+
+`promote_deploy`는 설정 저장소의 허용한 파일에서 이미지 digest 한 줄만 바꾼 커밋을 브랜치에 올리고 다시 읽어 확인한다. 계약은 `docs/design/v0.1-executor.md`의 #8 절.
+
+```toml
+[exec.promote]
+repo = "example-org/example-config"
+branch = "main"
+
+[[exec.promote.files]]
+service = "service:checkout"
+env = "prod"
+path = "apps/checkout/prod/kustomization.yaml"
+line_prefix = "    digest: sha256:"
+```
+
+| 키 | 규칙 |
+|---|---|
+| `promote.repo`, `promote.branch` | 설정 저장소와 배포가 읽는 브랜치. 주소, 계정, 토큰은 `exec.github`의 것을 씀 |
+| `promote.files` | 1~256개. `(service, env)`가 겹치지 않음 |
+| `files.service`, `files.env` | 승인의 `service`, `to_env`와 같은 값. 각 1~1024바이트, 제어 문자 없음 |
+| `files.path` | `open_pr`이 바꾸는 경로와 같은 규칙. 승인한 커밋에서 262144바이트 이하 UTF-8인 일반 파일 |
+| `files.line_prefix` | 1~200바이트, 제어 문자 없음. 앞 빈칸까지 적음 |
+
+- 고치는 줄은 `line_prefix` 뒤에 소문자 16진 64자만 있는 줄. 파일에 하나만 있어야 하고 YAML로 해석하지 않음. 줄 끝 문자와 나머지 바이트는 그대로 둠
+- 승인의 `bound_sha`는 설정 저장소 브랜치의 head. 실행 직전의 head가 다르면 `head_moved`로 멈춤. 새 커밋의 부모도 `bound_sha`라 확인한 뒤에 다른 커밋이 올라가면 GitHub가 갱신을 거부하고 실패로 기록함
+- 커밋 메시지에 `Bot-Guard-Proposal: <proposal_id>`와 배포 노트의 SHA-256을 적음. 노트의 내용은 옮기지 않음
+- 되읽을 때 메시지의 표식으로 커밋을 찾고 부모, 바뀐 파일과 줄 수, digest를 승인 내용과 비교함. 다르면 실패로 기록하고 커밋은 남음. 사람이 되돌림
+- 성공은 설정 커밋까지임. 배포가 끝났는지는 보지 않음
+
+설정 저장소의 전제:
+
+- 토큰의 계정이 그 브랜치에 바로 push할 수 있음. 리뷰 필수 규칙이 있으면 이 계정만 예외로 둠
+- force push 금지. 브랜치를 뒤로 돌리면 되돌린 커밋이 승격 커밋과 함께 다시 들어갈 수 있음
+- `unknown`인 승격이 남아 있는 동안 `exec.promote`의 `repo`, `branch`, `path`, `line_prefix`를 바꾸지 않음. 되읽기가 지금 설정의 자리를 봄
+
+### 음소거 핸들러
+
+`mute_alert`는 Alertmanager에 만료가 있는 음소거를 넣고 목록에서 다시 찾아 확인한다. 계약은 `docs/design/v0.1-executor.md`의 #26 절.
+
+```toml
+[exec.alertmanager]
+base_url = "https://alerts.example.com"
+auth = "token_file"
+token_file = "/run/bot-guard/alertmanager-token"
+```
+
+| 키 | 규칙 |
+|---|---|
+| `alertmanager.base_url` | `https://<호스트>[:포트]` 또는 `http://127.0.0.1:<포트>` |
+| `alertmanager.auth` | `token_file` 또는 `none`. `none`은 `http://127.0.0.1:<포트>`일 때만 |
+| `alertmanager.token_file` | 절대 경로. `auth = "none"`이면 적지 않음. 파일 규칙은 `github.token_file`과 같음 |
+
+- `matchers` 요소는 `<라벨>=<값>`. 라벨은 `[a-zA-Z_][a-zA-Z0-9_]*` 128자 이하이고 겹치지 않음. 값은 첫 `=` 뒤의 전부이고 따옴표도 값의 일부로 봄
+- `alertname` 매처가 꼭 있어야 함. `=~`, `!=`, `!~`와 빈 값은 거부. `=` 바로 뒤가 `~`인 값도 정규식으로 보고 거부
+- 끝 시각은 승인 시각에 `duration`을 더한 값. 실행이 늦으면 음소거가 그만큼 짧아지고, 남은 시간이 60초보다 짧으면 넣지 않음. `duration`은 정의와 별도로 604800초(7일)까지
+- 음소거의 `comment` 마지막 줄에 `bot-guard proposal_id=<값>`을 적고 되읽을 때 이 줄로 찾음. 매처, 끝 시각이 승인 내용과 다르거나 끝 시각 전에 만료됐으면 실패로 기록함
+- 되읽기가 다르다고 판정해도 넣은 음소거는 남음. 사람이 만료시키거나 끝 시각에 Alertmanager가 만료시킴
+- 끝 시각이 지난 뒤 목록에 없으면 적용 여부를 정하지 않고 `unknown`으로 둠. Alertmanager가 만료된 음소거를 보관 기간 뒤에 지우기 때문
+
+### IP 차단 핸들러
+
+`block_ip`는 게이트웨이의 차단 목록 파일에 만료가 있는 항목을 넣고 다시 읽어 확인한다. 계약은 `docs/design/v0.1-executor.md`의 #20 절.
+
+되읽기는 목록 파일까지만 본다. 게이트웨이가 이 파일을 적용했는지 읽는 구현이 생기기 전에는 운영 `guard.toml`의 허용 목록에 `block_ip`를 적지 않는다.
+
+```toml
+[exec.block_ip]
+readback_attempts = 3
+readback_interval_ms = 500
+
+[[exec.block_ip.gateways]]
+name = "edge-1"
+file = "/var/lib/bot-guard/edge-1-blocklist.json"
+```
+
+| 키 | 규칙 |
+|---|---|
+| `block_ip.readback_attempts` | 1~10 |
+| `block_ip.readback_interval_ms` | 0~5000. 기다리는 동안 다음 승인도 기다림 |
+| `block_ip.gateways` | 1~16개. `name`과 `file`이 각각 겹치지 않음 |
+| `gateways.name` | 승인의 `gateway`와 같은 이름. 1~1024바이트, 제어 문자 없음. `exec.lists.gateways`에도 적음 |
+| `gateways.file` | 차단 목록 파일의 절대 경로 |
+| `exec.lists.never_block` | 1개 이상의 CIDR. 자기 서비스의 공인 대역과 관리 접속 대역 |
+
+- `cidr`은 표준 표기만 받음(`2001:db8::/48`은 받고 `2001:DB8::/48`은 거부). 사설·예약 등 특수 대역, IPv4 `/24`와 IPv6 `/48`보다 넓은 대역, `never_block`과 겹치는 대역, 만료 전인 기존 항목과 겹치는 대역은 거부
+- 만료 시각은 승인 시각에 `ttl`을 더한 값. 실행이 늦으면 차단이 그만큼 짧아지고, 남은 시간이 60초보다 짧으면 넣지 않음. `ttl`은 정의와 별도로 86400초(하루)까지
+- 되읽을 때는 `proposal_id`로 항목을 찾아 `cidr`과 `expires_at`을 비교함. 없거나 읽지 못하면 `readback_attempts`번까지 다시 읽음
+
+차단 목록 파일:
+
+```json
+{"version":1,"entries":[{"cidr":"198.51.100.7/32","expires_at":1800003600,"proposal_id":"prop-0001"}]}
+```
+
+- 처음 파일 `{"version":1,"entries":[]}`은 운영자가 만듦. 파일이 없거나 형식이 틀리면 만들거나 고치지 않고 실패로 기록함
+- 4194304바이트, 10000개까지. 심볼릭 링크는 거부
+- 쓰기는 같은 폴더의 `<file>.tmp`에 쓴 뒤 이름을 바꿈. 파일이 새 inode가 되므로 게이트웨이는 경로로 다시 열어야 함. 권한, 소유자, 그룹은 원래 파일의 값을 옮기고 옮기지 못하면 바꾸지 않음
+- 실행기와 `exec cleanup`은 `<file>.lock`으로 차례를 정함(최대 5초 대기). 잠금 파일은 만든 계정만 열 수 있으므로 두 명령을 같은 계정으로 실행함. 사람이 파일을 직접 고칠 때는 두 명령을 멈춤
+- `unknown`인 차단이 남아 있는 동안 그 게이트웨이의 `name`과 `file`을 바꾸지 않음. 되읽기가 지금 설정의 파일을 봄
+- 만료된 항목은 `bot-guard exec cleanup`이 지움. 운영 호스트의 타이머로 주기 실행함
 
 ### 첨부
 
@@ -581,6 +684,7 @@ paths = ["docs/", "README.md"]
 bot-guard exec init --store <DB 경로>
 bot-guard exec run --config <guard.toml> --store <DB 경로> --envelope <파일|-> [--attachment <이름>=<파일|->]...
 bot-guard exec reconcile --config <guard.toml> --store <DB 경로>
+bot-guard exec cleanup --config <guard.toml>
 ```
 
 - 옵션은 적은 순서만 받음. `-`는 표준 입력이고 전체에서 한 번만 쓸 수 있음. 파일은 일반 파일만 받음
@@ -591,11 +695,13 @@ bot-guard exec reconcile --config <guard.toml> --store <DB 경로>
 - 기록 줄에 토큰이 있거나 토큰 파일을 다시 읽지 못하면 줄을 쓰지 않음
 - 표준 오류는 `bot-guard: exec: ` 줄. `run`은 `nonce`, `state`, `reason`, `reconcile`은 남은 미확인마다 `nonce`, `action`, `reason`
 - 미확인 알림을 보낼 곳이 아직 없어 `reconcile`은 부를 때마다 보내지 못했다는 줄을 남김
+- `cleanup`은 `exec.block_ip`의 게이트웨이마다 만료된 차단만 지우고 다시 읽어 확인함. 한 곳이 실패해도 나머지를 계속함. 저장소와 토큰 파일은 읽지 않음
+- `cleanup`은 게이트웨이마다 기록 줄 하나와 표준 오류 한 줄(`gateway`, 지운 수 `removed` 또는 실패 `reason`)을 씀
 
 | 종료 코드 | 뜻 |
 |---|---|
-| 0 | `run`은 `succeeded`. `init`은 만듦. `reconcile`은 남은 미확인 없음 |
-| 1 | `failed` |
+| 0 | `run`은 `succeeded`. `init`은 만듦. `reconcile`은 남은 미확인 없음. `cleanup`은 모든 게이트웨이 성공 |
+| 1 | `failed`. `cleanup`은 실패한 게이트웨이가 있음 |
 | 3 | `unknown`이거나 호출 뒤 저장 실패. `reconcile`은 미확인이 남음 |
 | 4 | 실행은 끝났고 기록 줄을 쓰지 못함. 상태는 표준 오류와 저장소에 있음 |
 | 125 | 바깥 시스템을 바꾸기 전에 거부. 표준 오류 마지막 줄이 `bot-guard: refused: <코드>: <설명>` |
@@ -617,6 +723,7 @@ bot-guard exec reconcile --config <guard.toml> --store <DB 경로>
 | 실행한 건 | 「승인 1회 실행」의 표 | `bot.category`에 저장소의 `reason`. 되읽기를 거쳤으면 `readback` 단계가 붙음 | 있음 |
 | 승인을 검증한 뒤 거부한 건 | `failure` | `bot.refusal`에 거부 코드 | 있음 |
 | 승인을 검증하지 못한 건 | `failure` | `bot.refusal`에 거부 코드 | 없음. `bot.task_key`는 `unverified` |
+| 만료된 차단 정리(`Record::cleanup`) | `success`, `failure` | `bot.category`는 `cleanup` | 없음. `bot.trigger`는 `schedule`, `bot.task_key`는 `cleanup:<게이트웨이>` |
 
 - 저장소의 행에서 다시 만들 수 있어 내보내기에 실패해도 실행 결과는 그대로다. `started` 행은 기록이 없다
 - 핸들러와 사람이 적은 글(`detail`)은 넣지 않는다. `Record::line`은 부르는 쪽이 준 유출 검사에 걸리면 내용 대신 오류를 돌려준다
@@ -680,9 +787,15 @@ CI의 `deny` job이 cargo-deny 0.22.3으로 `deny.toml`을 검사한다. 실행 
 - 승인 1회 실행과 재시작 처리는 macOS에서 시험용 핸들러로 확인했다. 프로세스를 `abort`로 죽인 뒤 다시 여는 시험이며, 전원 차단 뒤 커밋이 남는지는 확인하지 못했다(SQLite의 `synchronous=EXTRA`, `fullfsync` 문서에 기댐)
 - GitHub 핸들러는 127.0.0.1의 mock 서버로만 확인했다. 실제 토큰으로 이슈와 PR을 만드는 것, GitHub의 읽기 지연에 `settle_secs`(이슈 120초, PR 300초)가 맞는지는 확인하지 못했다(#9의 토큰이 필요함)
 - GitHub가 이슈와 PR 본문을 바이트 그대로 돌려주는지 확인하지 못했다. 다르면 정상 실행이 `readback_mismatch`(`body`)가 된다. 제목과 본문 길이의 실제 상한도 확인하지 못했다. 넘으면 422라 적용되지 않은 것으로 기록한다
-- 게이트웨이 되읽기는 확인하지 못했다. 핸들러 이슈에서 정한다
+- 승격 핸들러는 mock 서버와, macOS에서 실제 git 저장소를 읽고 쓰는 127.0.0.1의 가짜 GitHub로 확인했다. 뒤쪽은 `bot-guard exec run`으로 정상 승격과 확인 뒤에 다른 커밋이 올라간 경우를 돌렸다. 실제 GitHub가 동시 갱신에 422로 답하는지, 봇 계정이 설정 저장소의 브랜치에 쓸 수 있는지, `settle_secs`(300초)가 맞는지는 확인하지 못했다(#9의 토큰과 ruleset이 필요함)
+- 승격 커밋을 찾을 때 GitHub의 경로별 커밋 목록을 쓴다. 되읽기 전에 같은 파일의 충돌을 다른 쪽 내용으로 합친 병합이 들어오면 이 커밋이 목록에서 빠질 수 있다. 실제 GitHub의 동작은 확인하지 못했다
+- 배포 도구가 정해지지 않아 승격 뒤의 동기화 상태와 실행 중 digest는 확인하지 않는다
+- 음소거 핸들러는 mock 서버와 macOS에 띄운 Alertmanager 0.35.1 한 대(127.0.0.1, 인증 없음)로 확인했다. `endsAt`은 같은 시각으로, `comment`의 줄바꿈은 그대로 돌아왔다. 토큰을 쓰는 원격 Alertmanager, 여러 대로 띄웠을 때 넣은 곳과 읽은 곳의 지연에 `settle_secs`(60초)가 맞는지, 실제 알림이 음소거되는지는 확인하지 못했다
+- 음소거 핸들러는 매처가 `alert` 객체와 같은 규칙인지 보지 않는다. 제안과 서명 단계의 규칙이 맡는다
+- IP 차단 핸들러와 `exec cleanup`은 임시 폴더의 목록 파일로 확인했다. 게이트웨이가 이 파일을 읽어 실제로 막는지, `expires_at`을 스스로 지키는지는 확인하지 못했다(게이트웨이가 정해지지 않음, `ops-board#18`). 게이트웨이가 만료를 지키지 않으면 `cleanup`이 멈춘 동안 차단이 남는다
+- 차단 목록 파일은 쓰는 도중의 전원 차단, 네트워크 파일 시스템에서 확인하지 못했다. 시계가 앞으로 크게 뛴 호스트에서 `cleanup`을 돌리면 만료 전 항목이 지워진다. 시각 동기화는 운영 호스트의 전제다
 - 허용 목록은 시험용 핸들러로 확인했다
-- 실행기 명령은 127.0.0.1의 mock 서버로 `create_issue`를 끝까지 돌려 확인했다. 승인 서비스가 봉투와 첨부를 이 명령에 넘기는 연결과 `reconcile`의 주기 실행(#2)은 아직 없다
+- 실행기 명령은 127.0.0.1의 mock 서버로 `create_issue`와 `mute_alert`를 끝까지 돌려 확인했다. 승인 서비스가 봉투와 첨부를 이 명령에 넘기는 연결과 `reconcile`의 주기 실행(#2)은 아직 없다
 - 선점한 뒤 호출 전에 죽은 실행은 다음에 저장소를 열 때 `failed/interrupted_before_call`이 되고 기록 줄은 나가지 않는다. 저장소의 행으로만 남는다
 - 규칙 판정이 `ontology`의 Go 구현과 같은지는 확인하지 못했다. 공용 벡터가 아직 없다(`ontology#31`, `ontology#32`). 특수 대역 표와 금지 시간대의 모양은 이 저장소의 설계 문서에서 정한 값이다
 - 공통 기록은 시험용 핸들러로 만든 27줄을 `bot-record` 8c893a0의 `botrecord-emit`에 넣어 형식 검사를 통과하는 것을 확인했다. 받는 서버가 없는 상태였다. 실제 Collector와 Langfuse까지 보낸 결과, 일일 대사와 맞는지는 확인하지 못했다. 기록을 보내는 쪽은 아직 연결하지 않았다

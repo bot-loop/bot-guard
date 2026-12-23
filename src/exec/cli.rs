@@ -1,4 +1,4 @@
-//! `bot-guard exec init`, `run`, `reconcile`. 계약은 `docs/design/v0.1-executor.md`의 #25 절.
+//! `bot-guard exec init`, `run`, `reconcile`, `cleanup`. 계약은 `docs/design/v0.1-executor.md`의 #25, #20 절.
 //! 표준 출력에는 기록 줄만, 표준 오류에는 고정 코드와 설명만 쓴다.
 
 use std::ffi::{OsStr, OsString};
@@ -11,6 +11,7 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use rustix::fs::OFlags;
 
+use super::blocklist::{self, FileBlocklist};
 use super::{
     Allowlist, AttachmentSource, Executor, Notifier, Now, Record, Refusal, Row, RunError, State,
     StoreError, create_store, handlers,
@@ -23,7 +24,8 @@ use crate::token::Token;
 
 const USAGE: &str = "bot-guard exec init --store <DB 경로> | \
      bot-guard exec run --config <파일> --store <DB 경로> --envelope <파일|-> [--attachment <이름>=<파일|->]... | \
-     bot-guard exec reconcile --config <파일> --store <DB 경로>";
+     bot-guard exec reconcile --config <파일> --store <DB 경로> | \
+     bot-guard exec cleanup --config <파일>";
 const MAX_CONFIG_BYTES: u64 = 65_536;
 
 const SUCCEEDED: u8 = 0;
@@ -46,6 +48,7 @@ pub fn main(args: &[OsString]) -> Result<u8, sandbox::Refusal> {
             attachments,
         } => run(config, store, envelope, attachments),
         Command::Reconcile { config, store } => reconcile(config, store),
+        Command::Cleanup { config } => cleanup(config),
     }
 }
 
@@ -77,6 +80,9 @@ enum Command<'a> {
         config: &'a Path,
         store: &'a Path,
     },
+    Cleanup {
+        config: &'a Path,
+    },
 }
 
 impl Command<'_> {
@@ -96,6 +102,9 @@ impl Command<'_> {
                     store: Path::new(store),
                 })
             }
+            ("cleanup", [[c, config]]) if c == "--config" => Some(Command::Cleanup {
+                config: Path::new(config),
+            }),
             ("run", [[c, config], [s, store], [e, envelope], rest @ ..])
                 if c == "--config" && s == "--store" && e == "--envelope" =>
             {
@@ -163,7 +172,12 @@ struct Tokens {
 
 impl Tokens {
     fn read(cfg: &ExecConfig) -> Result<Tokens, &'static str> {
-        let files: Vec<PathBuf> = cfg.github.iter().map(|g| g.token_file.clone()).collect();
+        let github = cfg.github.as_ref().map(|g| &g.token_file);
+        let alertmanager = cfg
+            .alertmanager
+            .as_ref()
+            .and_then(|a| a.token_file.as_ref());
+        let files: Vec<PathBuf> = github.into_iter().chain(alertmanager).cloned().collect();
         let at_start = read_tokens(&files)?;
         Ok(Tokens { files, at_start })
     }
@@ -175,12 +189,7 @@ impl Tokens {
             let mut tokens = self.at_start.iter().chain(&current);
             tokens.any(|token| token.appears_in(bytes))
         };
-        let line = record.line(&leaked).map_err(|e| e.to_string())?;
-        let mut stdout = io::stdout().lock();
-        stdout
-            .write_all(format!("{line}\n").as_bytes())
-            .and_then(|()| stdout.flush())
-            .map_err(|e| e.to_string())
+        print_record(record, &leaked)
     }
 
     /// 거부의 기록 줄을 쓰고 표준 오류에 적을 거부를 만든다. 기록에 실패해도 거부는 그대로다.
@@ -200,9 +209,7 @@ impl Tokens {
     }
 
     fn record_or_log(&self, record: &Record) -> bool {
-        self.write_record(record)
-            .inspect_err(|why| log(&format!("기록 줄을 쓰지 못했습니다: {why}")))
-            .is_ok()
+        written(self.write_record(record))
     }
 
     /// 저장소의 행으로 만든 기록 줄을 쓴다.
@@ -219,6 +226,22 @@ impl Tokens {
             }
         }
     }
+}
+
+fn print_record(record: &Record, leaked: &dyn Fn(&[u8]) -> bool) -> Result<(), String> {
+    let line = record.line(leaked).map_err(|e| e.to_string())?;
+    let mut stdout = io::stdout().lock();
+    stdout
+        .write_all(format!("{line}\n").as_bytes())
+        .and_then(|()| stdout.flush())
+        .map_err(|e| e.to_string())
+}
+
+/// 기록 줄을 썼는지. 쓰지 못한 이유는 표준 오류에 남긴다.
+fn written(outcome: Result<(), String>) -> bool {
+    outcome
+        .inspect_err(|why| log(&format!("기록 줄을 쓰지 못했습니다: {why}")))
+        .is_ok()
 }
 
 fn read_tokens(files: &[PathBuf]) -> Result<Vec<Token>, &'static str> {
@@ -241,19 +264,26 @@ struct Startup {
     tokens: Tokens,
 }
 
+fn malformed(why: String) -> sandbox::Refusal {
+    sandbox::Refusal::new("config_malformed", why)
+}
+
+fn read_config(config: &Path) -> Result<GuardConfig, sandbox::Refusal> {
+    let bytes = open_regular(config)
+        .and_then(|file| read_up_to(file, MAX_CONFIG_BYTES))
+        .map_err(|e| {
+            sandbox::Refusal::new("config_unreadable", format!("{}: {e}", config.display()))
+        })?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(malformed(format!("{MAX_CONFIG_BYTES}바이트를 넘습니다")));
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| malformed("UTF-8이 아닙니다".into()))?;
+    GuardConfig::from_toml_str(text).map_err(|e| malformed(describe(&e)))
+}
+
 impl Startup {
     fn read(config: &Path) -> Result<Startup, sandbox::Refusal> {
-        let malformed = |why: String| sandbox::Refusal::new("config_malformed", why);
-        let bytes = open_regular(config)
-            .and_then(|file| read_up_to(file, MAX_CONFIG_BYTES))
-            .map_err(|e| {
-                sandbox::Refusal::new("config_unreadable", format!("{}: {e}", config.display()))
-            })?;
-        if bytes.len() as u64 > MAX_CONFIG_BYTES {
-            return Err(malformed(format!("{MAX_CONFIG_BYTES}바이트를 넘습니다")));
-        }
-        let text = std::str::from_utf8(&bytes).map_err(|_| malformed("UTF-8이 아닙니다".into()))?;
-        let cfg = GuardConfig::from_toml_str(text).map_err(|e| malformed(describe(&e)))?;
+        let cfg = read_config(config)?;
         let exec = cfg.exec.ok_or_else(|| {
             sandbox::Refusal::new("exec_config_missing", "설정에 [exec] 절이 없습니다")
         })?;
@@ -443,6 +473,41 @@ fn reconcile(config: &Path, store: &Path) -> Result<u8, sandbox::Refusal> {
     })
 }
 
+/// 게이트웨이마다 만료된 차단을 지우고 기록 줄을 쓴다. 한 곳이 실패해도 나머지를 계속한다.
+/// 저장소와 토큰을 쓰지 않으므로 읽지 않는다. 그 파일이 틀려도 만료된 차단은 풀려야 한다.
+fn cleanup(config: &Path) -> Result<u8, sandbox::Refusal> {
+    let block_ip = read_config(config)?
+        .exec
+        .and_then(|exec| exec.block_ip)
+        .ok_or_else(|| {
+            sandbox::Refusal::new(
+                "exec_config_missing",
+                "설정에 [exec.block_ip] 절이 없습니다",
+            )
+        })?;
+    let (mut cleaned, mut recorded) = (true, true);
+    for gateway in &block_ip.gateways {
+        let name = &gateway.name;
+        let start = now();
+        let outcome = blocklist::clean(&FileBlocklist::new(&gateway.file), start);
+        match outcome {
+            Ok(removed) => log(&format!("gateway={name} removed={removed}")),
+            Err(code) => log(&format!("gateway={name} reason={code}")),
+        }
+        cleaned &= outcome.is_ok();
+        let record = Record::cleanup(name, outcome.is_ok(), start, now());
+        // 읽은 토큰이 없고 기록에는 설정의 게이트웨이 이름과 고정 문자열뿐이다
+        recorded &= written(print_record(&record, &|_| false));
+    }
+    Ok(if !cleaned {
+        FAILED
+    } else if recorded {
+        SUCCEEDED
+    } else {
+        NOT_RECORDED
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -459,7 +524,9 @@ mod tests {
             "init --store",
             "init --store a b",
             "init --config a",
-            "cleanup --config a",
+            "cleanup",
+            "cleanup --store a",
+            "cleanup --config a --store b",
             "reconcile --store b --config a",
             "reconcile --config a",
             "run --config a --store b",
@@ -474,6 +541,11 @@ mod tests {
         ] {
             assert_eq!(Command::parse(&args(bad)), None, "{bad}");
         }
+        let cleanup = args("cleanup --config a");
+        let want = Command::Cleanup {
+            config: Path::new("a"),
+        };
+        assert_eq!(Command::parse(&cleanup), Some(want));
         let line = "run --config a --store b --envelope - --attachment x=c=d --attachment y=./-";
         let args = args(line);
         let want = Command::Run {

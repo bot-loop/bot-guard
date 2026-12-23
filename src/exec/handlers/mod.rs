@@ -1,26 +1,47 @@
 //! 액션별 확인, 호출, 되읽기. 계약은 `docs/design/v0.1-executor.md`.
 
+mod block_ip;
 mod create_issue;
 pub(crate) mod github;
+mod mute_alert;
 mod open_pr;
+mod promote_deploy;
 #[cfg(test)]
 pub(super) mod testing;
 
 use super::{Attachments, Now};
 use crate::approval::Approval;
 use crate::config::ExecConfig;
+use block_ip::BlockIp;
 use create_issue::CreateIssue;
 use github::GitHub;
+use mute_alert::MuteAlert;
 use open_pr::OpenPr;
+use promote_deploy::PromoteDeploy;
 
 /// 구현한 핸들러 이름. handlers.txt와 같다.
-pub const NAMES: &[&str] = &["create_issue", "open_pr"];
+pub const NAMES: &[&str] = &[
+    "block_ip",
+    "create_issue",
+    "mute_alert",
+    "open_pr",
+    "promote_deploy",
+];
 
 /// 설정이 있는 핸들러만 만든다.
-pub fn build(cfg: &ExecConfig, _now: &Now) -> Vec<(&'static str, Box<dyn Handler>)> {
+pub fn build(cfg: &ExecConfig, now: &Now) -> Vec<(&'static str, Box<dyn Handler>)> {
     let mut handlers: Vec<(&'static str, Box<dyn Handler>)> = Vec::new();
+    if let Some(block_ip) = &cfg.block_ip {
+        handlers.push(("block_ip", Box::new(BlockIp::new(block_ip, now))));
+    }
     if let Some(github) = &cfg.github {
         handlers.push(("create_issue", Box::new(CreateIssue(GitHub::new(github)))));
+    }
+    if let Some(alertmanager) = &cfg.alertmanager {
+        let handler = MuteAlert::new(alertmanager, now);
+        handlers.push(("mute_alert", Box::new(handler)));
+    }
+    if let Some(github) = &cfg.github {
         handlers.push((
             "open_pr",
             Box::new(OpenPr {
@@ -28,6 +49,15 @@ pub fn build(cfg: &ExecConfig, _now: &Now) -> Vec<(&'static str, Box<dyn Handler
                 allowed: cfg.open_pr.clone(),
             }),
         ));
+        if let Some(promote) = &cfg.promote {
+            handlers.push((
+                "promote_deploy",
+                Box::new(PromoteDeploy {
+                    github: GitHub::new(github),
+                    config: promote.clone(),
+                }),
+            ));
+        }
     }
     handlers
 }
@@ -91,11 +121,29 @@ mod tests {
 
         let now: Now = Arc::new(|| 0);
         let example = include_str!("../../../guard.toml.example");
+        let names = |cfg: &ExecConfig| -> Vec<&str> {
+            build(cfg, &now).iter().map(|(name, _)| *name).collect()
+        };
         let mut cfg = GuardConfig::from_toml_str(example).unwrap().exec.unwrap();
-        let built: Vec<&str> = build(&cfg, &now).iter().map(|(name, _)| *name).collect();
-        assert_eq!(built, NAMES);
+        assert_eq!(names(&cfg), NAMES);
+
+        let github = cfg.github.take();
+        assert_eq!(names(&cfg), ["block_ip", "mute_alert"]);
+
+        cfg.github = github;
+        cfg.alertmanager = None;
+        assert_eq!(
+            names(&cfg),
+            ["block_ip", "create_issue", "open_pr", "promote_deploy"]
+        );
+
+        cfg.promote = None;
+        assert_eq!(names(&cfg), ["block_ip", "create_issue", "open_pr"]);
 
         cfg.github = None;
-        assert!(build(&cfg, &now).is_empty());
+        assert_eq!(names(&cfg), ["block_ip"]);
+
+        cfg.block_ip = None;
+        assert!(names(&cfg).is_empty());
     }
 }

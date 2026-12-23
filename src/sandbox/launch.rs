@@ -23,7 +23,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const KILL_GRACE: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(10);
 /// 확인 스크립트에서 시스템 호출 필터가 걸리지 않았음을 알리는 종료 코드.
-const UNFILTERED: i32 = 9;
+pub(super) const UNFILTERED: i32 = 9;
 
 /// 실행 한 번이 쓰는 디렉터리. 끝나면 지운다.
 pub struct RunDirs {
@@ -252,13 +252,18 @@ impl Listener {
 }
 
 /// 확인용 프로세스를 띄운다. 신호를 받았으면 `Signaled`가 돌아온다.
-fn run_probe(launch: &Launch, policy: &Resolved, signals: &mut Signals) -> Result<Ended, Refusal> {
+fn run_probe(
+    launch: &Launch,
+    policy: &Resolved,
+    signals: &mut Signals,
+    timeout: Duration,
+) -> Result<Ended, Refusal> {
     let mut command = process(launch, policy)?;
     command.stdin(Stdio::null()).stdout(Stdio::null());
-    match supervise(command, signals, Some(PROBE_TIMEOUT))? {
+    match supervise(command, signals, Some(timeout))? {
         Ended::TimedOut => Err(Refusal::new(
             "backend_probe",
-            "사전 확인이 30초를 넘었습니다",
+            format!("사전 확인이 {}초를 넘었습니다", timeout.as_secs()),
         )),
         ended => Ok(ended),
     }
@@ -267,7 +272,7 @@ fn run_probe(launch: &Launch, policy: &Resolved, signals: &mut Signals) -> Resul
 /// `status`는 런처의 `/proc/self/status`. 런처가 물려받아 자식에게도 걸리는 필터를
 /// 백엔드의 것으로 세지 않도록 `added`만큼 늘었는지 본다.
 #[cfg(any(target_os = "linux", test))]
-fn filter_check(status: &str, added: u32) -> Result<String, Refusal> {
+pub(super) fn filter_check(status: &str, added: u32) -> Result<String, Refusal> {
     let inherited: u32 = status
         .lines()
         .find_map(|l| l.strip_prefix("Seccomp_filters:"))
@@ -306,7 +311,7 @@ fn probe(
         args: vec!["-c".into(), listener.connect.clone().into()],
         env: Vec::new(),
     };
-    if let Ended::Signaled(signal) = run_probe(&control, policy, signals)? {
+    if let Ended::Signaled(signal) = run_probe(&control, policy, signals, PROBE_TIMEOUT)? {
         return Ok(Some(signal));
     }
     if !listener.reached()? {
@@ -326,7 +331,8 @@ fn probe(
         listener.connect,
         quote(canary)
     );
-    match run_probe(&backend.launch(dirs, &script), policy, signals)? {
+    let sandboxed = backend.launch(dirs, &script);
+    match run_probe(&sandboxed, policy, signals, PROBE_TIMEOUT)? {
         Ended::Signaled(signal) => return Ok(Some(signal)),
         Ended::Exited(status) if status.success() => {}
         Ended::Exited(status) if status.code() == Some(UNFILTERED) => {
@@ -408,6 +414,38 @@ fn exit_code(status: ExitStatus) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sandbox::policy::BackendKind;
+
+    #[test]
+    fn probe_over_timeout_is_refused() {
+        let policy = Resolved {
+            read: Vec::new(),
+            write: Vec::new(),
+            domains: Vec::new(),
+            path: Vec::new(),
+            env: Vec::new(),
+            kind: BackendKind::Srt,
+            package_dir: PathBuf::new(),
+            node: PathBuf::new(),
+            home: PathBuf::new(),
+        };
+        let stuck = Launch {
+            program: "/bin/sleep".into(),
+            args: vec!["30".into()],
+            env: Vec::new(),
+        };
+        // 테스트 프로세스의 신호 처리를 바꾸지 않게 아무 신호도 받지 않는다
+        let mut signals = Signals::new([0; 0]).unwrap();
+        let started = Instant::now();
+        let refusal = run_probe(&stuck, &policy, &mut signals, Duration::from_secs(1))
+            .err()
+            .expect("시간 상한을 넘긴 사전 확인이 통과했습니다");
+        assert_eq!(
+            refusal,
+            Refusal::new("backend_probe", "사전 확인이 1초를 넘었습니다")
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
 
     #[test]
     fn inherited_seccomp_filters_are_not_counted() {

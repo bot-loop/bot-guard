@@ -106,6 +106,15 @@ impl Record {
         }
         Record(run(&attrs, at, at))
     }
+
+    /// 만료된 차단을 정리한 결과. 승인을 거친 액션이 아니라 `bot.proposed_action`이 없다.
+    pub fn cleanup(gateway: &str, ok: bool, start: i64, end: i64) -> Record {
+        let status = if ok { "success" } else { "failure" };
+        let mut attrs = common(status, &format!("cleanup:{gateway}"), "none");
+        attrs.insert("bot.trigger", "schedule".to_owned());
+        attrs.insert("bot.category", "cleanup".to_owned());
+        Record(run(&attrs, start, end.max(start)))
+    }
 }
 
 fn common(execution_status: &str, task_key: &str, approval_status: &str) -> Attrs {

@@ -1,16 +1,20 @@
-//! GitHub 핸들러가 함께 쓰는 이름·경로 규칙, 제안 표식, 조회 응답의 모양.
+//! GitHub 핸들러가 함께 쓰는 이름·경로 규칙, 제안 표식, 커밋 만들기와 조회.
 
 use serde::Deserialize;
+use serde::de::IgnoredAny;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::Observation;
 use crate::approval::{Approval, ParamValue, is_lower_hex};
 use crate::config::GithubConfig;
 use crate::exec::attachments::Attachments;
-use crate::exec::http::Api;
+use crate::exec::http::{Api, Failure, Method};
 
 const MARKER_PREFIX: &str = "<!-- bot-guard proposal_id=";
 const MAX_BODY_CHARS: usize = 65_536;
+const RAW: &str = "application/vnd.github.raw+json";
+const FILE_MODE: &str = "100644";
 
 /// `^[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}$`. 두 부분 모두 `.`과 `..`이 아니다.
 pub(crate) fn is_repo(s: &str) -> bool {
@@ -66,6 +70,74 @@ impl GitHub {
             login: cfg.login.clone(),
         }
     }
+
+    /// 브랜치가 지금 가리키는 커밋.
+    pub(super) fn head(&self, repo: &str, branch: &str) -> Result<Sha, Failure> {
+        let head: Ref = self
+            .api
+            .get(&format!("/repos/{repo}/git/ref/heads/{branch}"))?;
+        Ok(head.object.sha)
+    }
+
+    /// 커밋의 모든 경로. `truncated`면 일부만 있다.
+    pub(super) fn tree(&self, repo: &str, commit: &str) -> Result<Tree, Failure> {
+        self.api
+            .get(&format!("/repos/{repo}/git/trees/{commit}?recursive=1"))
+    }
+
+    /// 커밋에 있는 파일의 바이트.
+    pub(super) fn file(&self, repo: &str, path: &str, commit: &str) -> Result<Vec<u8>, Failure> {
+        self.api
+            .get_bytes(&format!("/repos/{repo}/contents/{path}?ref={commit}"), RAW)
+    }
+
+    /// `parent` 위에 일반 파일을 바꾼 커밋. `files`는 경로와 파일 전체 내용이다.
+    /// 브랜치가 가리키지 않아 여기까지는 저장소에 보이는 변경이 없다.
+    pub(super) fn commit<'a>(
+        &self,
+        repo: &str,
+        parent: &str,
+        files: impl IntoIterator<Item = (&'a str, &'a str)>,
+        message: &str,
+    ) -> Result<Sha, Failure> {
+        let git = format!("/repos/{repo}/git");
+        let base: GitCommit = self.api.get(&format!("{git}/commits/{parent}"))?;
+        let entries: Vec<Value> = files
+            .into_iter()
+            .map(|(path, content)| {
+                json!({ "path": path, "mode": FILE_MODE, "type": "blob", "content": content })
+            })
+            .collect();
+        let tree: Object = self.api.send(
+            Method::POST,
+            &format!("{git}/trees"),
+            &json!({ "base_tree": base.tree.sha.as_str(), "tree": entries }),
+            201,
+        )?;
+        let commit: Object = self.api.send(
+            Method::POST,
+            &format!("{git}/commits"),
+            &json!({ "message": message, "tree": tree.sha.as_str(), "parents": [parent] }),
+            201,
+        )?;
+        Ok(commit.sha)
+    }
+
+    /// 브랜치를 `commit`으로 옮긴다. 지금 커밋이 `commit`의 조상이 아니면 GitHub가 거부한다.
+    pub(super) fn fast_forward(
+        &self,
+        repo: &str,
+        branch: &str,
+        commit: &Sha,
+    ) -> Result<(), Failure> {
+        let IgnoredAny = self.api.send(
+            Method::PATCH,
+            &format!("/repos/{repo}/git/refs/heads/{branch}"),
+            &json!({ "sha": commit.as_str(), "force": false }),
+            200,
+        )?;
+        Ok(())
+    }
 }
 
 /// 문자열 파라미터. 없으면 빈 문자열이고, 부르는 쪽의 형식 검사가 거부한다.
@@ -90,6 +162,25 @@ pub(super) fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// HTML 주석과 커밋 메시지에 그대로 넣을 수 있는 `proposal_id`.
+pub(super) fn proposal_id(approval: &Approval) -> Result<&str, &'static str> {
+    let id = &approval.proposal_id;
+    let ok = (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b));
+    if ok {
+        Ok(id)
+    } else {
+        Err("proposal_id_unsupported")
+    }
+}
+
+/// 이 제안의 커밋 메시지에 한 줄로 들어가는 표식.
+pub(super) fn commit_marker(proposal_id: &str) -> String {
+    format!("Bot-Guard-Proposal: {proposal_id}")
+}
+
 /// 제목과 본문이 있는 글(이슈, PR)의 승인 값.
 pub(super) struct Post<'a> {
     pub(super) repo: &'a str,
@@ -100,23 +191,15 @@ pub(super) struct Post<'a> {
 impl<'a> Post<'a> {
     /// `repo_param`은 저장소 이름이 든 파라미터.
     pub(super) fn read(approval: &'a Approval, repo_param: &str) -> Result<Post<'a>, &'static str> {
-        let post = Post {
-            repo: text(approval, repo_param),
-            title: text(approval, "title"),
-            proposal_id: &approval.proposal_id,
-        };
-        if !is_repo(post.repo) {
+        let repo = text(approval, repo_param);
+        if !is_repo(repo) {
             return Err("repo_format");
         }
-        let id = post.proposal_id;
-        // HTML 주석과 커밋 메시지에 그대로 들어간다
-        if !(1..=128).contains(&id.len())
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
-        {
-            return Err("proposal_id_unsupported");
-        }
+        let post = Post {
+            repo,
+            title: text(approval, "title"),
+            proposal_id: proposal_id(approval)?,
+        };
         if post.title.is_empty() || post.title.trim() != post.title {
             return Err("title_format");
         }
@@ -209,6 +292,50 @@ impl TryFrom<String> for Sha {
 #[derive(Deserialize)]
 pub(super) struct Object {
     pub(super) sha: Sha,
+}
+
+#[derive(Deserialize)]
+struct Ref {
+    object: Object,
+}
+
+#[derive(Deserialize)]
+struct GitCommit {
+    tree: Object,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Tree {
+    pub(super) truncated: bool,
+    pub(super) tree: Vec<TreeEntry>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct TreeEntry {
+    pub(super) path: String,
+    mode: String,
+    #[serde(rename = "type")]
+    pub(super) kind: String,
+}
+
+impl TreeEntry {
+    /// 심볼릭 링크, 서브모듈, 실행 파일이 아닌 일반 파일.
+    pub(super) fn is_plain_file(&self) -> bool {
+        self.mode == FILE_MODE && self.kind == "blob"
+    }
+}
+
+/// 커밋 목록의 항목.
+#[derive(Deserialize)]
+pub(super) struct ListedCommit {
+    pub(super) sha: Sha,
+    pub(super) commit: CommitMessage,
+    pub(super) parents: Vec<Object>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CommitMessage {
+    pub(super) message: String,
 }
 
 #[cfg(test)]

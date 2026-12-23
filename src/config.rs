@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use ed25519_dalek::VerifyingKey;
 use serde::Deserialize;
 
-use crate::actions::ActionTypes;
-use crate::approval::{ActionDefs, decode_key_bytes};
+use crate::actions::{ActionTypes, Cidr};
+use crate::approval::{ActionDefs, decode_key_bytes, has_control};
 use crate::exec::handlers::github::{is_branch, is_login, is_path, is_repo};
 use crate::proxy::config::is_base_url;
 
@@ -53,6 +53,12 @@ pub struct ExecConfig {
     /// 없으면 GitHub 핸들러를 만들지 않는다.
     pub github: Option<GithubConfig>,
     pub open_pr: Vec<OpenPrEntry>,
+    /// 없으면 음소거 핸들러를 만들지 않는다.
+    pub alertmanager: Option<AlertmanagerConfig>,
+    /// 이 값이나 `github`가 없으면 승격 핸들러를 만들지 않는다.
+    pub promote: Option<PromoteConfig>,
+    /// 없으면 IP 차단 핸들러를 만들지 않는다.
+    pub block_ip: Option<BlockIpConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -72,6 +78,44 @@ impl GithubConfig {
             "exec.github.login"
         } else if !self.token_file.is_absolute() {
             "exec.github.token_file"
+        } else {
+            return Ok(());
+        };
+        Err(ConfigError::BadValue { field })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertmanagerConfig {
+    pub base_url: String,
+    pub auth: AlertmanagerAuth,
+    /// `auth`가 `token_file`일 때만 있다.
+    pub token_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertmanagerAuth {
+    None,
+    TokenFile,
+}
+
+impl AlertmanagerConfig {
+    fn check(&self) -> Result<(), ConfigError> {
+        // `is_base_url`이 받는 http 주소는 127.0.0.1뿐이다
+        let loopback = self.base_url.starts_with("http://");
+        let token_ok = match (self.auth, &self.token_file) {
+            (AlertmanagerAuth::None, None) => true,
+            (AlertmanagerAuth::TokenFile, Some(file)) => file.is_absolute(),
+            _ => false,
+        };
+        let field = if !is_base_url(&self.base_url) {
+            "exec.alertmanager.base_url"
+        } else if self.auth == AlertmanagerAuth::None && !loopback {
+            "exec.alertmanager.auth"
+        } else if !token_ok {
+            "exec.alertmanager.token_file"
         } else {
             return Ok(());
         };
@@ -106,6 +150,151 @@ impl OpenPrEntry {
             return Ok(());
         };
         Err(ConfigError::BadValue { field })
+    }
+}
+
+/// 승격이 커밋하는 설정 저장소와 그 안에서 고칠 수 있는 줄.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromoteConfig {
+    pub repo: String,
+    pub branch: String,
+    pub files: Vec<PromoteFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromoteFile {
+    pub service: String,
+    pub env: String,
+    pub path: String,
+    /// 고치는 줄에서 소문자 16진 64자 앞의 전부.
+    pub line_prefix: String,
+}
+
+/// 1~`max`바이트이고 제어 문자가 없다.
+fn line_ok(s: &str, max: usize) -> bool {
+    (1..=max).contains(&s.len()) && !has_control(s)
+}
+
+impl PromoteFile {
+    fn check(&self) -> Result<(), ConfigError> {
+        // 서비스와 환경은 커밋 메시지의 첫 줄에 들어간다
+        let field = if !line_ok(&self.service, 1024) {
+            "exec.promote.files.service"
+        } else if !line_ok(&self.env, 1024) {
+            "exec.promote.files.env"
+        } else if !is_path(&self.path) {
+            "exec.promote.files.path"
+        } else if !line_ok(&self.line_prefix, 200) {
+            "exec.promote.files.line_prefix"
+        } else {
+            return Ok(());
+        };
+        Err(ConfigError::BadValue { field })
+    }
+}
+
+impl PromoteConfig {
+    fn check(&self) -> Result<(), ConfigError> {
+        let field = if !is_repo(&self.repo) {
+            Some("exec.promote.repo")
+        } else if !is_branch(&self.branch) {
+            Some("exec.promote.branch")
+        } else if !(1..=256).contains(&self.files.len()) {
+            Some("exec.promote.files")
+        } else {
+            None
+        };
+        if let Some(field) = field {
+            return Err(ConfigError::BadValue { field });
+        }
+        let mut seen = BTreeSet::new();
+        for file in &self.files {
+            file.check()?;
+            if !seen.insert((&file.service, &file.env)) {
+                return Err(ConfigError::BadExec {
+                    entry: format!("promote {} {}", file.service, file.env),
+                    reason: "duplicate",
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 차단 목록을 가진 게이트웨이와 되읽기 재시도.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockIpConfig {
+    pub readback_attempts: u32,
+    pub readback_interval_ms: u64,
+    pub gateways: Vec<BlockGateway>,
+    /// `exec.lists.never_block`. 비어 있지 않다.
+    pub never_block: Vec<Cidr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlockGateway {
+    pub name: String,
+    /// 차단 목록 파일. 없으면 만들지 않는다.
+    pub file: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBlockIp {
+    readback_attempts: u32,
+    readback_interval_ms: u64,
+    gateways: Vec<BlockGateway>,
+}
+
+impl RawBlockIp {
+    fn read(self, lists: &BTreeMap<String, Vec<String>>) -> Result<BlockIpConfig, ConfigError> {
+        let field = if !(1..=10).contains(&self.readback_attempts) {
+            Some("exec.block_ip.readback_attempts")
+        } else if self.readback_interval_ms > 5000 {
+            Some("exec.block_ip.readback_interval_ms")
+        } else if !(1..=16).contains(&self.gateways.len()) {
+            Some("exec.block_ip.gateways")
+        } else if !self.gateways.iter().all(|g| line_ok(&g.name, 1024)) {
+            Some("exec.block_ip.gateways.name")
+        } else if !self
+            .gateways
+            .iter()
+            .all(|g| g.file.is_absolute() && g.file.file_name().is_some())
+        {
+            Some("exec.block_ip.gateways.file")
+        } else {
+            None
+        };
+        if let Some(field) = field {
+            return Err(ConfigError::BadValue { field });
+        }
+        let bad = |entry: String, reason| ConfigError::BadExec { entry, reason };
+        for (i, g) in self.gateways.iter().enumerate() {
+            if self.gateways[..i]
+                .iter()
+                .any(|p| p.name == g.name || p.file == g.file)
+            {
+                return Err(bad(format!("block_ip {}", g.name), "duplicate"));
+            }
+        }
+        let never_block = lists
+            .get("never_block")
+            .ok_or_else(|| bad("never_block".into(), "list_missing"))?
+            .iter()
+            .map(|s| Cidr::parse(s))
+            .collect::<Option<Vec<_>>>()
+            // 빈 목록은 보호할 대역을 적는 것을 잊은 설정으로 본다
+            .filter(|list| !list.is_empty())
+            .ok_or_else(|| bad("never_block".into(), "list_value"))?;
+        Ok(BlockIpConfig {
+            readback_attempts: self.readback_attempts,
+            readback_interval_ms: self.readback_interval_ms,
+            gateways: self.gateways,
+            never_block,
+        })
     }
 }
 
@@ -249,6 +438,9 @@ struct RawExec {
     github: Option<GithubConfig>,
     #[serde(default)]
     open_pr: Vec<OpenPrEntry>,
+    alertmanager: Option<AlertmanagerConfig>,
+    promote: Option<PromoteConfig>,
+    block_ip: Option<RawBlockIp>,
 }
 
 #[derive(Deserialize)]
@@ -337,6 +529,13 @@ impl TryFrom<RawExec> for ExecConfig {
                 return Err(bad(format!("open_pr {} {}", e.repo, e.base), "duplicate"));
             }
         }
+        if let Some(alertmanager) = &raw.alertmanager {
+            alertmanager.check()?;
+        }
+        if let Some(promote) = &raw.promote {
+            promote.check()?;
+        }
+        let block_ip = raw.block_ip.map(|b| b.read(&raw.lists)).transpose()?;
         Ok(ExecConfig {
             allow: raw.allow,
             lists: Lists {
@@ -345,6 +544,9 @@ impl TryFrom<RawExec> for ExecConfig {
             },
             github: raw.github,
             open_pr: raw.open_pr,
+            alertmanager: raw.alertmanager,
+            promote: raw.promote,
+            block_ip,
         })
     }
 }
@@ -685,6 +887,66 @@ mod tests {
         }
     }
 
+    fn alertmanager(base_url: &str, rest: &str) -> Result<AlertmanagerConfig, ConfigError> {
+        let toml = format!("[exec.alertmanager]\nbase_url = {base_url:?}\n{rest}");
+        exec(&toml).map(|cfg| cfg.alertmanager.unwrap())
+    }
+
+    #[test]
+    fn alertmanager_table() {
+        const URL: &str = "https://alerts.example.com";
+        const TOKEN: &str = "auth = \"token_file\"\ntoken_file = \"/run/token\"";
+        for url in [URL, "http://127.0.0.1:20900"] {
+            let cfg = alertmanager(url, TOKEN).unwrap();
+            assert_eq!(cfg.token_file, Some(PathBuf::from("/run/token")));
+        }
+        for (url, rest, field) in [
+            (
+                "http://alerts.example.com",
+                TOKEN,
+                "exec.alertmanager.base_url",
+            ),
+            (
+                "https://alerts.example.com/x",
+                TOKEN,
+                "exec.alertmanager.base_url",
+            ),
+            (URL, "auth = \"token_file\"", "exec.alertmanager.token_file"),
+            (
+                URL,
+                "auth = \"token_file\"\ntoken_file = \"token\"",
+                "exec.alertmanager.token_file",
+            ),
+        ] {
+            let err = alertmanager(url, rest).unwrap_err();
+            assert_eq!(err, ConfigError::BadValue { field }, "{url} {rest}");
+        }
+        for rest in [
+            "token_file = \"/run/token\"",
+            "auth = \"basic\"",
+            "auth = \"token_file\"\ntoken_file = \"/run/token\"\ntoken = \"x\"",
+        ] {
+            let err = alertmanager(URL, rest).unwrap_err();
+            assert!(matches!(err, ConfigError::Parse(_)), "{rest}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn alertmanager_without_auth_is_loopback_only() {
+        const NONE: &str = "auth = \"none\"";
+        let cfg = alertmanager("http://127.0.0.1:20900", NONE).unwrap();
+        assert_eq!(cfg.token_file, None);
+        for url in ["https://alerts.example.com", "https://127.0.0.1:20900"] {
+            let field = "exec.alertmanager.auth";
+            let err = alertmanager(url, NONE).unwrap_err();
+            assert_eq!(err, ConfigError::BadValue { field }, "{url}");
+        }
+        let with_token = format!("{NONE}\ntoken_file = \"/run/token\"");
+        let field = "exec.alertmanager.token_file";
+        let err = alertmanager("http://127.0.0.1:20900", &with_token).unwrap_err();
+        assert_eq!(err, ConfigError::BadValue { field });
+    }
+
     #[test]
     fn open_pr_table() {
         let entry = |repo: &str, base: &str, paths: &[&str]| {
@@ -738,5 +1000,179 @@ mod tests {
                 field: "exec.open_pr"
             }
         );
+    }
+
+    #[test]
+    fn promote_table() {
+        let file = |key: &str, value: &str| {
+            let mut toml = String::from("[[exec.promote.files]]\n");
+            for (name, good) in [
+                ("service", "service:checkout"),
+                ("env", "prod"),
+                ("path", "apps/checkout/prod/kustomization.yaml"),
+                ("line_prefix", "    digest: sha256:"),
+            ] {
+                // JSON 문자열은 TOML 문자열로도 읽힌다
+                let value = serde_json::json!(if name == key { value } else { good });
+                toml.push_str(&format!("{name} = {value}\n"));
+            }
+            toml
+        };
+        let promote = |repo: &str, branch: &str, files: &str| {
+            let head = format!("[exec.promote]\nrepo = {repo:?}\nbranch = {branch:?}\n");
+            exec(&(head + files)).map(|cfg| cfg.promote.unwrap())
+        };
+        let files = |files: &str| promote("example-org/example-config", "main", files);
+
+        let one = file("", "");
+        let staging = file("env", "staging");
+        let cfg = files(&(one.clone() + &staging)).unwrap();
+        assert_eq!(cfg.files.len(), 2);
+        assert_eq!(cfg.files[0].line_prefix, "    digest: sha256:");
+        assert_eq!(
+            files(&(one.clone() + &staging + &one)).unwrap_err(),
+            bad("promote service:checkout prod", "duplicate")
+        );
+        assert!(files(&file("line_prefix", &"a".repeat(200))).is_ok());
+
+        let long = "a".repeat(201);
+        for (key, value, field) in [
+            ("service", "", "exec.promote.files.service"),
+            ("service", "a\nb", "exec.promote.files.service"),
+            ("env", "", "exec.promote.files.env"),
+            ("env", "prod\n", "exec.promote.files.env"),
+            ("path", "", "exec.promote.files.path"),
+            ("path", "/apps/a.yaml", "exec.promote.files.path"),
+            ("path", "apps/../a.yaml", "exec.promote.files.path"),
+            ("path", ".github/a.yml", "exec.promote.files.path"),
+            ("line_prefix", "", "exec.promote.files.line_prefix"),
+            ("line_prefix", "a\n", "exec.promote.files.line_prefix"),
+            ("line_prefix", &long, "exec.promote.files.line_prefix"),
+        ] {
+            let err = files(&file(key, value)).unwrap_err();
+            assert_eq!(err, ConfigError::BadValue { field }, "{key} {value:?}");
+        }
+        for (repo, branch, field) in [
+            ("example-org", "main", "exec.promote.repo"),
+            ("example-org/a", "a//b", "exec.promote.branch"),
+        ] {
+            let err = promote(repo, branch, &one).unwrap_err();
+            assert_eq!(err, ConfigError::BadValue { field });
+        }
+
+        let count = |n: usize| -> String {
+            (0..n)
+                .map(|i| file("service", &format!("service:{i}")))
+                .collect()
+        };
+        assert_eq!(files(&count(256)).unwrap().files.len(), 256);
+        for wrong in [count(257), "files = []".into()] {
+            let field = "exec.promote.files";
+            assert_eq!(files(&wrong).unwrap_err(), ConfigError::BadValue { field });
+        }
+        for wrong in [String::new(), one + "mode = \"100755\"\n"] {
+            let err = files(&wrong).unwrap_err();
+            assert!(matches!(err, ConfigError::Parse(_)), "{wrong}: {err:?}");
+        }
+    }
+
+    fn block_ip(
+        head: &str,
+        gateways: &str,
+        never_block: &str,
+    ) -> Result<BlockIpConfig, ConfigError> {
+        let toml = format!("[exec.lists]\n{never_block}\n[exec.block_ip]\n{head}\n{gateways}");
+        exec(&toml).map(|cfg| cfg.block_ip.unwrap())
+    }
+
+    fn gateway(name: &str, file: &str) -> String {
+        // JSON 문자열은 TOML 문자열로도 읽힌다
+        let (name, file) = (serde_json::json!(name), serde_json::json!(file));
+        format!("[[exec.block_ip.gateways]]\nname = {name}\nfile = {file}\n")
+    }
+
+    const READBACK: &str = "readback_attempts = 3\nreadback_interval_ms = 500";
+    const NEVER_BLOCK: &str = "never_block = [\"203.0.113.0/24\"]";
+
+    #[test]
+    fn block_ip_table() {
+        let one = gateway("edge-1", "/var/lib/a.json");
+        let two = one.clone() + &gateway("edge-2", "/var/lib/b.json");
+        let cfg = block_ip(READBACK, &two, NEVER_BLOCK).unwrap();
+        assert_eq!((cfg.readback_attempts, cfg.readback_interval_ms), (3, 500));
+        assert_eq!(cfg.gateways[1].name, "edge-2");
+        assert_eq!(cfg.gateways[1].file, PathBuf::from("/var/lib/b.json"));
+        assert_eq!(cfg.never_block, [Cidr::parse("203.0.113.0/24").unwrap()]);
+
+        let head = |attempts: i64, interval: i64| {
+            format!("readback_attempts = {attempts}\nreadback_interval_ms = {interval}")
+        };
+        for (attempts, interval, field) in [
+            (1, 0, None),
+            (10, 5000, None),
+            (0, 0, Some("exec.block_ip.readback_attempts")),
+            (11, 0, Some("exec.block_ip.readback_attempts")),
+            (1, 5001, Some("exec.block_ip.readback_interval_ms")),
+        ] {
+            let got = block_ip(&head(attempts, interval), &one, NEVER_BLOCK).err();
+            let want = field.map(|field| ConfigError::BadValue { field });
+            assert_eq!(got, want, "{attempts} {interval}");
+        }
+        let count = |n: usize| -> String {
+            (0..n)
+                .map(|i| gateway(&format!("g{i}"), &format!("/g{i}")))
+                .collect()
+        };
+        assert!(block_ip(READBACK, &count(16), NEVER_BLOCK).is_ok());
+        for (gateways, field) in [
+            (count(17), "exec.block_ip.gateways"),
+            ("gateways = []".into(), "exec.block_ip.gateways"),
+            (gateway("", "/a"), "exec.block_ip.gateways.name"),
+            (gateway("a\nb", "/a"), "exec.block_ip.gateways.name"),
+            (gateway("a", "a.json"), "exec.block_ip.gateways.file"),
+            (gateway("a", "/"), "exec.block_ip.gateways.file"),
+            (gateway("a", "/a/.."), "exec.block_ip.gateways.file"),
+        ] {
+            let err = block_ip(READBACK, &gateways, NEVER_BLOCK).unwrap_err();
+            assert_eq!(err, ConfigError::BadValue { field }, "{gateways}");
+        }
+        for again in [
+            gateway("edge-1", "/var/lib/c.json"),
+            gateway("edge-3", "/var/lib/a.json"),
+        ] {
+            let err = block_ip(READBACK, &(two.clone() + &again), NEVER_BLOCK).unwrap_err();
+            let ConfigError::BadExec { reason, .. } = err else {
+                panic!("{err:?}")
+            };
+            assert_eq!(reason, "duplicate");
+        }
+        for (head, gateways) in [
+            ("readback_attempts = 3", one.as_str()),
+            ("readback_interval_ms = 500", &one),
+            (READBACK, ""),
+            (READBACK, &(one.clone() + "api = \"x\"")),
+        ] {
+            let err = block_ip(head, gateways, NEVER_BLOCK).unwrap_err();
+            assert!(matches!(err, ConfigError::Parse(_)), "{head} {gateways}");
+        }
+    }
+
+    #[test]
+    fn empty_never_block_is_refused() {
+        let one = gateway("edge-1", "/var/lib/a.json");
+        for (list, reason) in [
+            ("", "list_missing"),
+            ("never_block = []", "list_value"),
+            ("never_block = [\"example.com\"]", "list_value"),
+            (
+                "never_block = [\"203.0.113.0/24\", \"203.0.113.1/24\"]",
+                "list_value",
+            ),
+        ] {
+            let err = block_ip(READBACK, &one, list).unwrap_err();
+            assert_eq!(err, bad("never_block", reason), "{list}");
+        }
+        // 차단 설정이 없으면 목록도 필요하지 않다
+        assert_eq!(exec("[exec]").unwrap().block_ip, None);
     }
 }

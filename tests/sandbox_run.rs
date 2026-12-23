@@ -168,6 +168,32 @@ fn missing_or_empty_policy_is_refused() {
 }
 
 #[test]
+fn fifo_policy_is_refused_without_blocking() {
+    let s = Sandbox::new("fifo-policy");
+    std::fs::remove_file(s.path("policy.toml")).unwrap();
+    let made = Command::new("mkfifo")
+        .arg(s.path("policy.toml"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let mut child = s.command(&["true"]).stderr(Stdio::piped()).spawn().unwrap();
+    // 쓰는 쪽이 없는 FIFO를 열면 끝나지 않으므로 시간을 재고 직접 죽인다
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("런처가 FIFO 정책 파일에서 멈췄습니다");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().unwrap();
+    s.assert_refused(&output, "policy_unreadable", 0);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("일반 파일이 아닙니다"), "{stderr}");
+}
+
+#[test]
 fn unknown_field_never_starts_backend() {
     let s = Sandbox::new("unknown-field");
     s.write_policy(
