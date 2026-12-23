@@ -219,6 +219,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::sandbox::launch::{UNFILTERED, filter_check};
     use crate::sandbox::policy::BackendKind;
 
     fn resolved(domains: &[(&str, u16)], write: &[&str]) -> Resolved {
@@ -318,6 +319,28 @@ mod tests {
             "",
         ] {
             assert_eq!(code(bad), Err("backend_version"), "{bad}");
+        }
+    }
+
+    /// 커널이 알려 주는 필터 수만 바꿔 넣고 확인 명령을 bash로 실행한다.
+    /// srt 0.0.84가 거는 필터는 둘이라 하나만 늘어도 거부해야 한다.
+    #[test]
+    fn one_missing_seccomp_filter_is_refused() {
+        let backend = Srt::new(&resolved(&[], &[]));
+        let status = |filters: u32| format!("Seccomp:\t2\nSeccomp_filters:\t{filters}\n");
+        for inherited in [0, 4] {
+            let check = filter_check(&status(inherited), backend.seccomp_filters()).unwrap();
+            let read = "$(</proc/self/status)";
+            assert!(check.contains(read), "{check}");
+            let script = check.replace(read, "$STATUS");
+            for (added, code) in [(0, UNFILTERED), (1, UNFILTERED), (2, 0)] {
+                let exit = std::process::Command::new("/bin/bash")
+                    .args(["-c", &script])
+                    .env("STATUS", status(inherited + added))
+                    .status()
+                    .unwrap();
+                assert_eq!(exit.code(), Some(code), "{inherited}+{added}: {script}");
+            }
         }
     }
 

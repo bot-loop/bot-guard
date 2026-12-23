@@ -9,6 +9,7 @@ on:
       - scripts/mcp-client.mjs
       - scripts/sandbox-connect.mjs
       - scripts/sandbox-refused.sh
+      - scripts/sandbox-filters.sh
       - scripts/sandbox-syscall.pl
       - scripts/sandbox-macos.pl
       - src/sandbox/**
@@ -111,5 +112,6 @@ jobs:
           rm -r "$bare/node_modules/@anthropic-ai/sandbox-runtime/vendor/seccomp"
           SRT_PKG=$bare/node_modules/@anthropic-ai/sandbox-runtime \
             scripts/sandbox-refused.sh "필터 도구 없음" "backend_probe: 샌드박스가 시스템 호출 필터"
+          scripts/sandbox-filters.sh
           as_root
           scripts/sandbox-refused.sh "되돌린 뒤 대조" 실행
