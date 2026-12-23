@@ -38,7 +38,8 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 
 | 경로 | 내용 | 상태 |
 |---|---|---|
-| `.github/workflows/ci.yml` | 이 저장소 CI(ubuntu, macOS), 의존성 검사 | 있음 |
+| `.github/workflows/ci.yml` | 이 저장소 CI(ubuntu, macOS) | 있음 |
+| `.github/workflows/deny.yml` | 의존성 검사(PR, main push, 매일) | 있음 |
 | `deny.toml` | cargo-deny 설정(라이선스, 취약점 공지, 출처, 중복 버전) | 있음 |
 | `src/lib.rs` | 크레이트 루트 | 있음 |
 | `src/token.rs` | 토큰 파일 읽기. 프록시와 실행기가 함께 씀 | 있음 |
@@ -733,6 +734,8 @@ bot-guard exec cleanup --config <guard.toml>
 
 ## 검증
 
+CI의 액션은 커밋 SHA로, Rust 툴체인은 워크플로의 `toolchain` 값(1.100.1)으로 고정한다. 올릴 때는 `.github/workflows`의 값을 모두 같이 바꾼다. 태그·브랜치를 쓰거나 값이 서로 다르면 `tests/ci_pins.rs`가 실패한다.
+
 ```sh
 cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
@@ -743,7 +746,7 @@ cargo deny --locked check
 
 ### 의존성 검사
 
-CI의 `deny` job이 cargo-deny 0.22.3으로 `deny.toml`을 검사한다. 실행 파일은 버전과 SHA-256을 `ci.yml`에 고정하고 해시가 다르면 실행 전에 멈춘다.
+`deny` 워크플로(`.github/workflows/deny.yml`)가 cargo-deny 0.22.3으로 `deny.toml`을 검사한다. PR, main push, 매일 03:23 UTC에 돈다. 실행 파일은 버전과 SHA-256을 `deny.yml`에 고정하고 해시가 다르면 실행 전에 멈춘다.
 
 | 검사 | 실패 | 경고 |
 |---|---|---|
@@ -762,7 +765,7 @@ CI의 `deny` job이 cargo-deny 0.22.3으로 `deny.toml`을 검사한다. 실행 
 - `verify_strict`와 `verify`를 바꿔도 실패하는 테스트가 없다. 정상 공개 키로는 작은 위수 R 서명을 만들 수 없고, 약한 공개 키는 설정 단계에서 막기 때문이다. `verify_strict`는 이중 방어다
 - 카드 대조는 벡터의 시험 정의와 고정한 `ontology` 정의로 확인했다. 뒤쪽은 이 저장소가 만든 카드로 서명한 시험이고 `bot-approval`이 만든 카드와의 대조는 하지 못했다
 - `cargo deny check`는 CI(x86_64 Linux)에서만 돌렸다. 금지 라이선스, 취약점·unsound 공지, yanked 버전, git·다른 레지스트리·path 의존성을 하나씩 넣으면 실패하는 것을 임시 브랜치에서 확인했다(#10)
-- `deny` job은 PR과 main push에서만 돈다. 그 사이에 나온 취약점 공지는 다음 실행 때 드러난다
+- `deny` 워크플로의 매일 실행은 main에 병합된 뒤에야 시작되어 예약 실행 자체는 확인하지 못했다. 공개 저장소는 60일 동안 활동이 없으면 GitHub가 예약 워크플로를 끈다. 꺼지면 Actions 화면에서 다시 켠다
 - 버전을 적은 path 의존성은 `cargo deny check`에 걸리지 않는다. 저장소 안에 들어온 코드라 리뷰에서 본다
 - `bot-approval#12`(Go) 구현이 같은 벡터로 같은 봉투를 만드는지는 확인하지 못했다
 - Linux 결과는 CI에서 확인한다

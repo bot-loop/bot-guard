@@ -14,6 +14,6 @@
 - `unsafe`는 OS 호출 경계(seccomp, Landlock, Seatbelt)에서만 쓰고 이유를 주석으로 적는다. 의존성 추가는 `cargo deny check`를 통과해야 한다.
 - 토큰, 서명 개인 키, 사내 주소, 사내 자료는 넣지 않는다. 테스트는 mock 서버와 임시 디렉터리로 한다. 로컬 서버는 unix 소켓이나 `127.0.0.1`에 포트를 적어 띄운다.
 - 테스트의 단언과 탈출 테스트 기대값은 사람이 정한다. 에이전트가 단언을 약하게 바꾸거나 테스트를 건너뛰게(`#[ignore]` 포함) 만들면 실패로 본다.
-- 검증 순서: `cargo fmt --all --check` → `cargo clippy --all-targets --locked -- -D warnings` → `cargo test --all-targets --locked` → 리뷰
+- 검증 순서: `cargo fmt --all --check` → `cargo clippy --all-targets --locked -- -D warnings` → `cargo test --all-targets --locked` → `cargo deny --locked check` → 리뷰
 - 돌려 보지 못한 것(특히 다른 OS의 샌드박스)은 README의 「확인한 것과 못 한 것」에 적는다
 - 이슈 제목은 `[영역] 대상 + 작업 명사`, 본문은 개조식(배경 / 할 일 / 완료 조건 / 선행). 커밋과 PR에 이슈 번호를 넣는다.
