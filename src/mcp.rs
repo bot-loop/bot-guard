@@ -4,6 +4,9 @@
 
 use std::ffi::OsString;
 use std::io::{BufRead, Read, Write};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -28,33 +31,91 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// 프록시의 요청 읽기 10초와 상류 20초보다 길다.
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(35);
 
+/// 동시에 처리하는 메시지 수. 도구 프록시가 받는 연결 16개의 절반이라 이 서버 하나가
+/// 프록시의 자리를 다 차지하지 못한다.
+const MAX_CONCURRENT: usize = 8;
+
 const INVALID_REQUEST: i64 = -32600;
 const INVALID_PARAMS: i64 = -32602;
 
-/// 표준 입력이 끝날 때까지 돈다. Err이면 시작하지 않았거나 표준 입력을 읽지 못했다.
+/// 표준 입력이 끝나고 받은 요청에 모두 답할 때까지 돈다. Err이면 시작하지 않았거나 표준 입력을
+/// 읽지 못했다. 답은 끝난 순서로 쓴다.
 pub fn serve(port: u16) -> Result<u8, Refusal> {
-    let proxy = ToolProxy::new(port, http_proxy(|name| std::env::var_os(name))?);
-    let mut input = std::io::stdin().lock();
+    let proxy = Arc::new(ToolProxy::new(
+        port,
+        http_proxy(|name| std::env::var_os(name))?,
+    ));
+    // 두 통로 모두 쌓아 두지 않는다. 처리할 자리가 없거나 클라이언트가 답을 읽지 않으면
+    // 표준 입력을 더 읽지 않는다
+    let (queue, messages) = mpsc::sync_channel(0);
+    let (sender, replies) = mpsc::sync_channel(0);
+    let messages = Arc::new(Mutex::new(messages));
+    for _ in 0..MAX_CONCURRENT {
+        let (proxy, messages, sender) = (proxy.clone(), messages.clone(), sender.clone());
+        spawn(move || work(&proxy, &messages, &sender))?;
+    }
+    let reader = spawn(move || read_messages(&mut std::io::stdin().lock(), &queue, &sender))?;
+
+    // 표준 입력을 기다리는 중에도 끝낼 수 있게 쓰기는 이 스레드가 한다
     let mut output = std::io::stdout().lock();
+    for reply in replies {
+        let written = output
+            .write_all(format!("{reply}\n").as_bytes())
+            .and_then(|()| output.flush());
+        // 표준 출력이 닫혔으면 답을 받을 쪽이 없다
+        if written.is_err() {
+            return Ok(0);
+        }
+    }
+    match reader.join() {
+        Ok(read) => read
+            .map(|()| 0)
+            .map_err(|e| Refusal::new("mcp_io", format!("표준 입력: {e}"))),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+fn spawn<T: Send + 'static>(
+    run: impl FnOnce() -> T + Send + 'static,
+) -> Result<JoinHandle<T>, Refusal> {
+    std::thread::Builder::new()
+        .spawn(run)
+        .map_err(|e| Refusal::new("mcp_io", format!("스레드: {e}")))
+}
+
+/// 표준 입력이 끝나거나 받을 쪽이 없어질 때까지 메시지를 넘긴다.
+fn read_messages(
+    input: &mut impl BufRead,
+    queue: &SyncSender<Vec<u8>>,
+    replies: &SyncSender<Value>,
+) -> std::io::Result<()> {
     loop {
-        let line =
-            read_line(&mut input).map_err(|e| Refusal::new("mcp_io", format!("표준 입력: {e}")))?;
-        let reply = match line {
-            Line::End => return Ok(0),
-            Line::TooLong => Some(failure(
-                None,
-                RpcError::new(INVALID_REQUEST, "Message too long"),
-            )),
-            Line::Message(line) => answer(&proxy, &line),
-        };
-        if let Some(reply) = reply {
-            let written = output
-                .write_all(format!("{reply}\n").as_bytes())
-                .and_then(|()| output.flush());
-            // 표준 출력이 닫혔으면 답을 받을 쪽이 없다
-            if written.is_err() {
-                return Ok(0);
+        let open = match read_line(input)? {
+            Line::End => return Ok(()),
+            Line::TooLong => {
+                let error = RpcError::new(INVALID_REQUEST, "Message too long");
+                replies.send(failure(None, error)).is_ok()
             }
+            Line::Message(line) => queue.send(line).is_ok(),
+        };
+        if !open {
+            return Ok(());
+        }
+    }
+}
+
+/// 메시지를 하나씩 받아 답한다. 상류를 기다리는 동안 잠금을 쥐지 않는다.
+fn work(proxy: &ToolProxy, messages: &Mutex<Receiver<Vec<u8>>>, replies: &SyncSender<Value>) {
+    loop {
+        let message = messages
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .recv();
+        let Ok(message) = message else { return };
+        if let Some(reply) = answer(proxy, &message)
+            && replies.send(reply).is_err()
+        {
+            return;
         }
     }
 }
