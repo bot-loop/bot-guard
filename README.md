@@ -102,7 +102,7 @@ bot-guard run --policy <파일> -- <명령> [인자...]
 - 표준 입력은 파이프나 `/dev/null`로 준다. 명령이 새 프로세스 그룹에서 돌아 터미널 입력을 받지 못한다
 - 명령을 띄우기 전에 읽기, 쓰기, 루프백 접속이 막히는지 확인한다. 허용 목록이 비어도 같다. Linux에서는 srt가 거는 seccomp 필터 2개가 늘었는지도 본다
 - 루트로 부르면 `root_user`로 거부한다
-- `write`가 srt의 의존 패키지와 겹치면 `path_overlap`으로 거부한다. `package_dir`에서 위로 올라가며 만나는 모든 `node_modules`와 그 안의 링크가 가리키는 곳이 대상이다. 끊어진 링크가 있으면 `backend_missing`으로 거부한다
+- `write`가 srt의 의존 패키지와 겹치면 `path_overlap`으로 거부한다. `package_dir`에서 위로 올라가며 만나는 모든 `node_modules`와 그 안의 링크가 가리키는 곳이 대상이다. `package_dir`과 의존 패키지를 찾아가며 거치는 링크나 디렉터리가 `write` 안에 있어도 같은 코드로 거부한다. 끊어진 링크가 있으면 `backend_missing`으로 거부한다
 - macOS에서 런처 환경에 이름에 `TOKEN`, `KEY`, `SECRET`이 든 변수가 있고 `env.pass`에 없으면 `launcher_env`로 거부한다. 샌드박스 안 명령이 런처의 환경 변수를 읽기 때문이다. `env -u <이름>`으로 지우고 부른다. `KEYTIMEOUT`처럼 비밀이 아닌 이름도 거부되고 `DB_PASSWORD`처럼 세 단어가 없는 이름은 통과한다
 - `network.domains`에 `github.com`, `githubusercontent.com`과 그 하위 도메인을 적으면 `policy_domain`으로 거부한다. GitHub 조회는 도구 프록시를 거친다. 프록시가 부르는 경로는 「도구 프록시」의 허용 표에 있는 것뿐이다
 - 계약 전체(값 규칙, 호스트 검사, 거부 코드)는 설계 문서 [bg-11](docs/design/tasks/bg-11.md), [bg-12](docs/design/tasks/bg-12.md), [bg-13](docs/design/tasks/bg-13.md), [bg-14](docs/design/tasks/bg-14.md)
@@ -776,7 +776,7 @@ cargo deny --locked check
 - 샌드박스 후보 srt 0.0.84의 탈출 시나리오를 macOS와 ubuntu-latest 러너에서 돌렸다(`docs/sandbox-decision.md`)
 - `scripts/sandbox-launcher.sh`를 macOS arm64와 Ubuntu 24.04 arm64 가상 머신에서 돌렸다. x86_64 Linux는 CI에서 확인한다. 실제 운영 호스트와 다른 배포판은 확인하지 못했다
 - Ubuntu의 AppArmor 사용자 네임스페이스 제한이 켜져 있으면 `backend_probe`로 거부한다. 운영 호스트의 전제는 「샌드박스 런처」에 적었고 호스트 설정은 #2에서 정한다
-- 호이스팅된 의존 패키지를 `write`에 넣은 정책의 거부는 npm으로 설치한 실제 srt로 확인했다. pnpm과 `npm link` 배치는 임시 디렉터리에 만든 링크로만 확인했다. `package_dir`을 `write` 안의 링크로 적은 정책과 pnpm 저장소의 하드 링크는 막지 못한다(#49)
+- 호이스팅된 의존 패키지를 `write`에 넣은 정책의 거부는 npm으로 설치한 실제 srt로 확인했다. pnpm과 `npm link` 배치는 임시 디렉터리에 만든 링크로만 확인했다. `write` 안의 링크를 거치는 `package_dir`과 의존 패키지의 거부는 macOS에서 실제 srt로 확인했다(#73). pnpm 저장소의 하드 링크는 막지 못한다(#49). `node`, `env.path`, `read`, `write`, 정책 파일 경로와 패키지 안쪽 파일이 `write` 안의 링크를 거치는 배치도 막지 못한다
 - `io_uring`, `setns`, 마운트 호출과 커널 취약점을 쓰는 탈출은 시험하지 않았다. 컨테이너 안에서의 실행도 확인하지 못했다
 - macOS에서는 샌드박스 안 명령이 같은 사용자 프로세스의 환경 변수 값을 읽는다. 런처 자신의 환경은 `launcher_env`로 거부하고 다른 프로세스는 막지 못한다. 이 사실은 `scripts/sandbox-launcher.sh`의 「한계」 시나리오로 고정했다(#13)
 - UDP 접속과 DNS 질의는 macOS에서 막히는 것을 확인했다. Linux의 UDP·DNS, 두 OS의 ICMP, 허용 도메인 안의 유출(도메인 프런팅)은 막는지 확인하지 않았다

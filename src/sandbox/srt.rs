@@ -2,12 +2,13 @@
 //! srt는 설정의 모르는 필드를 경고 없이 무시하므로 시험한 버전만 받는다.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::policy::{Resolved, system_read_paths};
+use super::policy::{Resolved, follow, system_read_paths};
 use super::{Backend, Launch, Refusal, RunDirs};
 
 /// 보안 하한. 내리지 않는다.
@@ -117,7 +118,11 @@ fn check_version(text: &str) -> Result<(), Refusal> {
 
 /// srt가 import하는 패키지가 놓일 수 있는 정규 경로. Node는 파일의 정규 경로에서 위로 올라가며
 /// `node_modules`를 찾고, 링크로 걸린 패키지의 의존 패키지는 링크가 가리키는 곳에서 다시 찾는다.
-pub(super) fn dependency_paths(package_dir: &Path) -> Result<BTreeSet<PathBuf>, Refusal> {
+/// 그 경로들을 찾아가며 거친 자리는 `passed`에 더한다.
+pub(super) fn dependency_paths(
+    package_dir: &Path,
+    passed: &mut BTreeSet<PathBuf>,
+) -> Result<BTreeSet<PathBuf>, Refusal> {
     let mut packages = BTreeSet::from([package_dir.to_path_buf()]);
     let mut searched = BTreeSet::new();
     let mut pending = vec![package_dir.to_path_buf()];
@@ -138,11 +143,11 @@ pub(super) fn dependency_paths(package_dir: &Path) -> Result<BTreeSet<PathBuf>, 
                 }
                 Err(e) => return Err(unusable(e)),
             }
-            let real = std::fs::canonicalize(&modules).map_err(unusable)?;
+            let real = follow(dir, OsStr::new("node_modules"), passed).map_err(unusable)?;
             if !searched.insert(real.clone()) {
                 continue;
             }
-            for found in installed(&real).map_err(unusable)? {
+            for found in installed(&real, passed).map_err(unusable)? {
                 if packages.insert(found.clone()) {
                     pending.push(found);
                 }
@@ -154,14 +159,14 @@ pub(super) fn dependency_paths(package_dir: &Path) -> Result<BTreeSet<PathBuf>, 
 }
 
 /// `node_modules` 바로 아래와 스코프(`@이름`) 아래 항목의 정규 경로.
-fn installed(modules: &Path) -> std::io::Result<Vec<PathBuf>> {
+fn installed(modules: &Path, passed: &mut BTreeSet<PathBuf>) -> std::io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(modules)? {
-        let entry = entry?;
-        let path = std::fs::canonicalize(entry.path())?;
-        if entry.file_name().as_encoded_bytes().starts_with(b"@") {
+        let name = entry?.file_name();
+        let path = follow(modules, &name, passed)?;
+        if name.as_encoded_bytes().starts_with(b"@") {
             for scoped in std::fs::read_dir(&path)? {
-                out.push(std::fs::canonicalize(scoped?.path())?);
+                out.push(follow(&path, &scoped?.file_name(), passed)?);
             }
         }
         out.push(path);
