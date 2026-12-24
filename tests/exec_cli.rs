@@ -666,6 +666,23 @@ fn startup_refusals() {
             assert_eq!(refused(&output), want, "{line} {to}");
         }
     }
+    // 해석 오류는 위치만 알리고 원문 줄은 옮기지 않는다
+    let number = config.lines().count() + 1;
+    for line in [
+        format!("token = \"{NEW_TOKEN}\""),
+        format!("token = \"{NEW_TOKEN}"),
+    ] {
+        write("leak.toml", &format!("{config}{line}\n"));
+        for command in [RUN, RECONCILE, CLEANUP] {
+            let output = setup.exec(&command.replace("guard.toml", "leak.toml"));
+            assert_eq!(refused(&output), "config_malformed", "{command}");
+            let text = stderr(&output);
+            assert!(text.contains(&format!("line {number}, ")), "{text}");
+            assert!(!text.contains(&line), "{text}");
+            assert!(!text.contains(NEW_TOKEN), "{text}");
+            assert_eq!(output.stdout, b"");
+        }
+    }
     let missing = setup.exec(&RUN.replace("envelope.json", "none"));
     assert_eq!(refused(&missing), "envelope_unreadable");
     assert_eq!(missing.stdout, b"");
