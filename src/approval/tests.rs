@@ -441,6 +441,16 @@ fn 승인자_빈_배열() {
 }
 
 #[test]
+fn 승인자_이름의_쉼표() {
+    for names in [r#"["alice,bob"]"#, r#"["alice","bob,"]"#, r#"[","]"#] {
+        let p = payload_json().replace(r#"["alice"]"#, names);
+        field_err(&p, "approvers", "comma");
+    }
+    let two = payload_json().replace(r#"["alice"]"#, r#"["alice","bob"]"#);
+    assert!(run_payload(&two).is_ok());
+}
+
+#[test]
 fn 중복_승인자는_승인자_부족이_아니다() {
     let p = payload_json().replace(r#"["alice"]"#, r#"["a","a"]"#);
     let env = sign(p.as_bytes());

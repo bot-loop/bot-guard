@@ -577,3 +577,37 @@ fn macos_refuses_launcher_secrets() {
         assert!(!stderr.contains(value), "{stderr}");
     }
 }
+
+/// 설계 순서: 정책 해석, 런처의 비밀 이름 거부, 비밀 이름 경고, 백엔드 확인.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_launcher_secrets_are_refused_between_policy_and_backend() {
+    let s = Sandbox::new("launcher-env-order");
+    s.srt_version("0.0.1");
+    let policy = s
+        .policy()
+        .replace(r#"pass = ["LANG"]"#, r#"pass = ["LANG", "PASSED_TOKEN"]"#);
+    s.write_policy(&policy);
+    let run = |with_secret: bool, cwd: &str| {
+        let mut command = s.command(&["true"]);
+        command
+            .current_dir(s.path(cwd))
+            .env("PASSED_TOKEN", "fake-token");
+        if with_secret {
+            command.env("DEMO_TOKEN", "fake-token");
+        }
+        command.output().unwrap()
+    };
+    let warned = |output: &Output| {
+        String::from_utf8_lossy(&output.stderr).contains("warning: env.pass의 PASSED_TOKEN")
+    };
+
+    // 셋이 모두 틀리면 정책, 정책이 맞으면 런처 환경, 그것도 맞으면 백엔드가 거부한다
+    s.assert_refused(&run(true, "home"), "cwd_outside", 0);
+    let refused = run(true, "ws");
+    s.assert_refused(&refused, "launcher_env", 0);
+    assert!(!warned(&refused), "{refused:?}");
+    let backend = run(false, "ws");
+    s.assert_refused(&backend, "backend_too_old", 0);
+    assert!(warned(&backend), "{backend:?}");
+}

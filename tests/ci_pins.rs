@@ -1,6 +1,6 @@
 //! CI 설정의 고정과 검사 순서가 되돌아가지 않았는지 본다.
 
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{collections::BTreeSet, fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
 fn read(path: &str) -> String {
     fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(path)).unwrap()
@@ -76,4 +76,55 @@ fn verification_order_includes_cargo_deny() {
         .find(|line| line.starts_with("- 검증 순서:"))
         .unwrap();
     assert!(order.contains("`cargo deny --locked check`"), "{order}");
+}
+
+/// 마지막 줄을 건너뛰면 고정한 커밋 하나가 생성과 `--check`에서 함께 빠진다.
+#[test]
+fn pins_script_reads_last_line_without_newline() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("pins-{}", std::process::id()));
+    for sub in ["bin", "scripts", "defs", "actions"] {
+        fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    fs::write(dir.join("actions/a.yaml"), "id: a\n").unwrap();
+    // 네트워크 없이 돌도록 git은 확인한 커밋만 적고, 둘째 커밋은 main에 없다고 답한다
+    let git = format!(
+        "#!/bin/sh\ncase \"$*\" in\n\
+         clone*) ;;\n\
+         *merge-base*) echo \"$5\" >> '{root}/seen'; [ \"$5\" != {second} ] ;;\n\
+         *archive*) tar -cf \"$5\" -C '{root}' actions ;;\n\
+         *) exit 9 ;;\nesac\n",
+        root = dir.display(),
+        second = "b".repeat(40),
+    );
+    for (name, body) in [
+        ("git", git.as_str()),
+        ("yq", "#!/bin/sh\n"),
+        ("jq", "#!/bin/sh\n"),
+    ] {
+        let path = dir.join("bin").join(name);
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(dir.join("scripts/pins.sh"), read("scripts/pins.sh")).unwrap();
+    let (first, second) = ("a".repeat(40), "b".repeat(40));
+    let commits = format!("{first}\n{second}");
+    fs::write(dir.join("defs/ontology-commits.txt"), &commits).unwrap();
+
+    let path = format!(
+        "{}:{}",
+        dir.join("bin").display(),
+        std::env::var("PATH").unwrap()
+    );
+    let output = Command::new("sh")
+        .arg(dir.join("scripts/pins.sh"))
+        .arg("--check")
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    let seen = fs::read_to_string(dir.join("seen")).unwrap_or_default();
+    fs::remove_dir_all(&dir).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(seen, format!("{commits}\n"), "{stderr}");
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert_eq!(stderr, format!("ontology main에 없는 커밋: {second}\n"));
 }

@@ -297,9 +297,16 @@ mod tests {
         let no_gap = sent_body().replace("\n\n<!--", "\n<!--");
         for (field, value, want) in [
             ("user", json!({ "login": "mallory" }), "author"),
+            // GitHub가 저장한 표기와 설정·승인의 표기가 다르면 성공으로 적지 않는다
+            ("user", json!({ "login": "Example-Bot" }), "author"),
             ("user", Value::Null, "author"),
             ("title", json!("응답 지연"), "title"),
             ("labels", json!([{ "name": "bug" }]), "labels"),
+            (
+                "labels",
+                json!([{ "name": "Bug" }, { "name": "ops" }]),
+                "labels",
+            ),
             (
                 "labels",
                 json!([{ "name": "bug" }, { "name": "ops" }, { "name": "x" }]),
@@ -344,6 +351,23 @@ mod tests {
         std::fs::remove_file(mock.token_file()).unwrap();
         let no_token = undetermined("token_unavailable");
         assert_eq!(handler.readback(&approval), no_token);
+    }
+
+    #[test]
+    fn approved_at_out_of_range_is_undetermined() {
+        let (mock, handler, mut approval, _) = setup("issue-approved-at");
+        let last = Timestamp::MAX.as_second() + 300;
+        for approved_at in [last + 1, i64::MAX, i64::MIN] {
+            approval.approved_at = approved_at;
+            let want = Observation::Undetermined("approved_at_range".into());
+            assert_eq!(handler.readback(&approval), want, "{approved_at}");
+        }
+        assert!(mock.log().is_empty());
+        // 표현할 수 있는 마지막 시각은 요청까지 간다
+        approval.approved_at = last;
+        let unknown_route = Observation::Undetermined("http_404".into());
+        assert_eq!(handler.readback(&approval), unknown_route);
+        assert_eq!(mock.log().len(), 1);
     }
 
     #[test]
