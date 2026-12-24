@@ -61,6 +61,10 @@ pub(super) fn check(a: &Approval, max_ttl_secs: i64) -> Result<(), ApprovalError
         if who.is_empty() || who.len() > 128 || has_control(who) {
             return Err(bad("approvers", "length_or_control"));
         }
+        // 실행 기록의 `bot.approved_by`가 이름을 쉼표로 이어 적는다
+        if who.contains(',') {
+            return Err(bad("approvers", "comma"));
+        }
     }
     let mut seen: Vec<&str> = a.approvers.iter().map(String::as_str).collect();
     seen.sort_unstable();

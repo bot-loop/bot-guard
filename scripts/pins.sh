@@ -19,7 +19,8 @@ emit() {
 
 git clone -q --bare --single-branch --branch main https://github.com/bot-loop/ontology "$work/ontology"
 : > "$work/lines"
-while IFS= read -r commit; do
+# 마지막 줄에 개행이 없으면 read는 값을 채우고도 실패를 돌려준다.
+while IFS= read -r commit || [ -n "$commit" ]; do
   on_main ontology "$commit"
   mkdir "$work/$commit"
   git -C "$work/ontology" archive -o "$work/$commit.tar" "$commit" actions

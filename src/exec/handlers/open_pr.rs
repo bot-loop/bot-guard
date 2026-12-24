@@ -746,6 +746,11 @@ mod tests {
                 edited(pull(), "/user/login", json!("mallory")),
                 "author",
             ),
+            (
+                PULLS,
+                edited(pull(), "/user/login", json!("Example-Bot")),
+                "author",
+            ),
             (PULLS, edited(pull(), "/user", Value::Null), "author"),
             (PULLS, edited(pull(), "/base/ref", json!("release")), "base"),
             (PULLS, edited(pull(), "/title", json!("x")), "title"),
