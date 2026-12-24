@@ -249,7 +249,7 @@ fn envelope_for(repo: &str, id: char, reason: &str) -> Vec<u8> {
 
 fn mute_envelope(id: char, reason: &str) -> Vec<u8> {
     let action = json!({
-        "action": "mute_alert", "target": "alert:1", "action_type_version": "41ebe215fcd35f36",
+        "action": "mute_alert", "target": "alert:1", "action_type_version": "d0fba6d3dcb440c4",
         "params": {
             "alert": "alert:1", "matchers": ["alertname=HighLatency"],
             "duration": 7200, "reason": "배포 중 지연 알림",

@@ -275,6 +275,78 @@ issue_labels = []
     }
 }
 
+fn open_pr(repo: &str) -> Value {
+    json!({
+        "proposal_id": "p-1", "action": "open_pr", "target": repo, "reason": "test",
+        "bound_sha": "b".repeat(40), "approvers": ["alice"],
+        "approved_at": APPROVED_AT, "expires_at": APPROVED_AT + 1800,
+        "nonce": nonce('a'), "traceparent": "", "action_type_version": "a1650f9d1a11a2b2",
+        "params": {
+            "repo": repo, "base": "main", "title": "제목",
+            "body": "body.md", "changes": "changes.json",
+        },
+        "attachments": [
+            {"name": "body.md", "sha256": "0".repeat(64), "size": 1},
+            {"name": "changes.json", "sha256": "0".repeat(64), "size": 1},
+        ],
+        "card_template": 1,
+    })
+}
+
+/// 저장소는 `targets`와 `config.pr_repos`에 모두 있어야 한다.
+#[test]
+fn pr_repo_outside_list_is_refused() {
+    let not_allowed = |code: &str| Refusal::NotAllowed(code.into());
+    let mut unbound = open_pr("example-org/both");
+    unbound["bound_sha"] = json!("");
+    for (payload, why) in [
+        (
+            open_pr("example-org/listed-only"),
+            not_allowed("target_not_listed"),
+        ),
+        (
+            open_pr("example-org/target-only"),
+            not_allowed("validation:repo_allowed"),
+        ),
+        (unbound, not_allowed("bound_sha_missing")),
+        // 목록을 모두 지난 승인은 첨부 확인에서 멈춘다
+        (
+            open_pr("example-org/both"),
+            Refusal::Attachment(AttachmentError::Missing),
+        ),
+    ] {
+        let (approval, exec) = config(
+            r#"
+[[exec.allow]]
+action = "open_pr"
+version = "a1650f9d1a11a2b2"
+targets = ["example-org/both", "example-org/target-only"]
+approvals = 1
+
+[exec.lists]
+pr_repos = ["example-org/both", "example-org/listed-only"]
+"#,
+        );
+        let dir = TempDir::new();
+        let fake = Fake::new(&dir.0);
+        let types = ActionTypes::pinned().unwrap();
+        let executor = Executor::open(
+            &fake.db(),
+            approval,
+            Box::new(allowlist(types, &exec, "open_pr", &fake)),
+            Box::new(fake.clone()),
+            Box::new(|| NOW),
+        )
+        .unwrap();
+        let setup = Setup {
+            _dir: dir,
+            fake,
+            executor,
+        };
+        assert_refused_with(&setup, DEFS, payload, why);
+    }
+}
+
 #[test]
 fn example_config_loads() {
     let cfg = GuardConfig::from_toml_str(EXAMPLE).unwrap();
@@ -282,6 +354,23 @@ fn example_config_loads() {
     let written = EXAMPLE.matches("\n[[exec.allow]]\n").count();
     assert!(written > 0);
     assert_eq!(exec.allow.len(), written);
+    let listed: Vec<_> = exec
+        .allow
+        .iter()
+        .map(|a| (a.action.as_str(), a.version.as_str()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("create_issue", "6aa4853a8d67f1db"),
+            ("open_pr", "a1650f9d1a11a2b2"),
+            ("mute_alert", "d0fba6d3dcb440c4"),
+            ("promote_deploy", "8656ea2b88206f7f"),
+        ]
+    );
+    // 예시의 두 목록이 어긋나면 핸들러나 허용 목록 한쪽에서 모두 거부된다
+    let handled: Vec<_> = exec.open_pr.iter().map(|e| e.repo.as_str()).collect();
+    assert_eq!(exec.lists.strings["pr_repos"], handled);
     let now: Now = Arc::new(|| NOW);
     let built = handlers::build(&exec, &now);
     Allowlist::new(ActionTypes::pinned().unwrap(), &exec, built, now).unwrap();
