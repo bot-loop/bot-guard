@@ -65,7 +65,7 @@ jobs:
         run: SRT_BIN="$HOME/.cache/botloop/srt/node_modules/.bin/srt" scripts/sandbox-escape.sh
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: stable
+          toolchain: 1.100.1
       - name: 런처 빌드
         run: cargo build --locked
       - name: 런처와 프록시 시나리오
