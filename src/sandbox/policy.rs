@@ -1,15 +1,18 @@
 //! 정책 파일 해석, 값 규칙, 호스트 검사. 기본값을 두지 않고 하나라도 어긋나면 거부한다.
 
 use std::collections::BTreeSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
 use super::{Refusal, srt};
 
 pub const MAX_POLICY_BYTES: usize = 65536;
+
+/// 경로 하나를 따라가며 거치는 링크 수의 상한. Linux 커널의 상한과 같다.
+const MAX_LINKS: usize = 40;
 
 /// 정책과 관계없이 읽기를 허용하는 경로. 넓히는 변경은 샌드박스 기본값을 느슨하게 하는 변경이다.
 #[cfg(target_os = "linux")]
@@ -298,8 +301,11 @@ impl Policy {
             .map_err(|e| Refusal::new("policy_unreadable", e.to_string()))?;
         let launcher = std::fs::canonicalize(host.launcher)
             .map_err(|e| Refusal::new("launch_io", format!("실행 파일 경로: {e}")))?;
+        let mut passed = BTreeSet::new();
+        follow(Path::new("/"), OsStr::new(&self.package_dir), &mut passed)
+            .map_err(|e| Refusal::new("path_missing", format!("{}: {e}", self.package_dir)))?;
         let dependencies = match self.kind {
-            BackendKind::Srt => srt::dependency_paths(&package_dir)?,
+            BackendKind::Srt => srt::dependency_paths(&package_dir, &mut passed)?,
         };
         let protected: Vec<&Path> = [&policy_file, &launcher, &package_dir, &node]
             .into_iter()
@@ -313,6 +319,18 @@ impl Policy {
                 return Err(Refusal::new(
                     "path_overlap",
                     format!("쓰기 경로 {}가 {}와 겹칩니다", w.display(), p.display()),
+                ));
+            }
+            // 거치는 자리의 상위는 `/`까지 모두 들어 있으므로 쓰기 경로 안에 있는지만 본다
+            // 쓰기 경로 자신보다 그 안의 링크가 뒤에 오므로 뒤에서부터 찾아 메시지에 링크를 적는다
+            if let Some(p) = passed.iter().rev().find(|p| p.starts_with(w)) {
+                return Err(Refusal::new(
+                    "path_overlap",
+                    format!(
+                        "패키지 경로가 쓰기 경로 {} 안의 {}를 거칩니다",
+                        w.display(),
+                        p.display()
+                    ),
                 ));
             }
         }
@@ -433,6 +451,49 @@ fn credential_paths(home: &Path) -> Vec<PathBuf> {
 
 fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
+}
+
+/// 정규 경로 `base`에서 `path`를 한 칸씩 따라가 정규 경로를 돌려주고 거친 자리를 `passed`에 더한다.
+/// 쓰기 경로 안에 그런 자리가 있으면 명령이 링크를 바꿔 다음 실행이 다른 곳을 읽게 할 수 있다.
+/// 링크 대상의 `..` 앞에 나온 디렉터리도 링크로 바꿀 수 있어 링크가 아닌 자리도 담는다.
+pub(super) fn follow(
+    base: &Path,
+    path: &OsStr,
+    passed: &mut BTreeSet<PathBuf>,
+) -> std::io::Result<PathBuf> {
+    let mut at = base.to_path_buf();
+    let mut rest = PathBuf::from(path);
+    let mut links = 0;
+    loop {
+        let mut parts = rest.components();
+        let Some(part) = parts.next() else {
+            return Ok(at);
+        };
+        let mut next = parts.as_path().to_path_buf();
+        match part {
+            Component::Normal(name) => {
+                let here = at.join(name);
+                if here.symlink_metadata()?.is_symlink() {
+                    links += 1;
+                    if links > MAX_LINKS {
+                        return Err(std::io::Error::other("링크를 너무 많이 거칩니다"));
+                    }
+                    next = std::fs::read_link(&here)?.join(next);
+                    passed.insert(here);
+                } else {
+                    // 대소문자를 가리지 않는 파일 시스템에서 실제 이름을 얻는다
+                    at = std::fs::canonicalize(here)?;
+                    passed.insert(at.clone());
+                }
+            }
+            Component::ParentDir => {
+                at.pop();
+            }
+            Component::RootDir => at = PathBuf::from("/"),
+            Component::CurDir | Component::Prefix(_) => {}
+        }
+        rest = next;
+    }
 }
 
 fn canonical(path: &str) -> Result<PathBuf, Refusal> {
@@ -1078,6 +1139,84 @@ mod tests {
                 "{write}"
             );
         }
+    }
+
+    #[test]
+    fn package_dir_through_write_is_refused() {
+        let f = installed("package-link");
+        let package = "app/srt/node_modules/@anthropic-ai/sandbox-runtime";
+        for (target, link) in [
+            // 마지막 자리, 중간 디렉터리, 다른 링크를 거친 링크
+            (f.at(package), "ws/direct"),
+            (f.at("app/srt"), "ws/parent"),
+            (f.at("ws/direct"), "chained"),
+            // 상대 경로 링크. `ws/sub`를 링크로 바꾸면 `..`가 다른 곳이 된다
+            (format!("ws/sub/../../{package}"), "dotdot"),
+            // 쓰기 경로 밖의 링크
+            (f.at(package), "outside"),
+        ] {
+            symlink(target, f.root.join(link)).unwrap();
+        }
+        let resolve = |package_dir: &str, write: &str| {
+            let mut policy = f.policy(&[], &[write], &["/usr/bin"]);
+            policy.package_dir = f.at(package_dir);
+            f.resolve_with(policy, write, Some("home"), Some("v"))
+        };
+        for package_dir in [
+            "ws/direct",
+            "ws/parent/node_modules/@anthropic-ai/sandbox-runtime",
+            "chained",
+            "dotdot",
+        ] {
+            let refusal = resolve(package_dir, "ws").unwrap_err();
+            assert_eq!(refusal.code, "path_overlap", "{package_dir}");
+            assert!(refusal.detail.contains("거칩니다"), "{}", refusal.detail);
+            // 링크가 있어도 쓰기 경로 밖이면 받는다
+            let resolved = resolve(package_dir, "other").unwrap();
+            assert_eq!(resolved.package_dir, f.root.join(package));
+        }
+        resolve("outside", "ws").unwrap();
+    }
+
+    /// macOS의 기본 파일 시스템은 대소문자를 가리지 않는다.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn package_dir_through_write_in_other_case_is_refused() {
+        let f = installed("package-case");
+        symlink(f.root.join("pkg"), f.root.join("ws/direct")).unwrap();
+        let mut policy = f.policy(&[], &["ws"], &["/usr/bin"]);
+        policy.package_dir = f.at("WS/direct");
+        let result = f.resolve_with(policy, "ws", Some("home"), Some("v"));
+        assert_eq!(refused(result), "path_overlap");
+    }
+
+    #[test]
+    fn dependencies_through_write_are_refused() {
+        let modules = "app/srt/node_modules";
+        for (name, link) in [
+            ("package", format!("{modules}/util")),
+            ("scoped", format!("{modules}/@pondwader/util")),
+            ("scope", format!("{modules}/@linked")),
+            ("modules", format!("{modules}/zod/node_modules")),
+        ] {
+            let f = installed(&format!("through-{name}"));
+            std::fs::create_dir_all(f.root.join("store/util")).unwrap();
+            // 의존 패키지 링크 -> ws/hop -> store. 최종 위치는 쓰기 경로 밖이다
+            symlink(f.root.join("store"), f.root.join("ws/hop")).unwrap();
+            symlink(f.root.join("ws/hop"), f.root.join(&link)).unwrap();
+            resolve_installed(&f, "other").unwrap();
+            let refusal = resolve_installed(&f, "ws").unwrap_err();
+            assert_eq!(refusal.code, "path_overlap", "{link}");
+            assert!(refusal.detail.contains("ws/hop"), "{}", refusal.detail);
+        }
+    }
+
+    #[test]
+    fn follow_stops_at_link_loop() {
+        let f = Fixture::new("loop");
+        symlink("b", f.root.join("a")).unwrap();
+        symlink("a", f.root.join("b")).unwrap();
+        follow(&f.root, OsStr::new("a"), &mut BTreeSet::new()).unwrap_err();
     }
 
     #[test]
