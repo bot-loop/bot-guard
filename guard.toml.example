@@ -17,8 +17,14 @@ targets = ["example-org/example-repo"]
 approvals = 1
 
 [[exec.allow]]
+action = "open_pr"
+version = "a1650f9d1a11a2b2"
+targets = ["example-org/example-repo"]
+approvals = 1
+
+[[exec.allow]]
 action = "mute_alert"
-version = "41ebe215fcd35f36"
+version = "d0fba6d3dcb440c4"
 targets = ["alert:*"]
 approvals = 1
 
@@ -32,6 +38,7 @@ approvals = 2
 [exec.lists]
 issue_containers = ["example-org/example-repo"]
 issue_labels = ["bug", "ops"]
+pr_repos = ["example-org/example-repo"]
 gateways = ["edge-1"]
 deploy_envs = ["staging", "prod"]
 never_block = ["203.0.113.0/24"]
@@ -46,7 +53,7 @@ base_url = "https://api.github.com"
 login = "example-bot"
 token_file = "/run/bot-guard/github-write-token"
 
-# PR을 열 수 있는 저장소와 바꿀 수 있는 경로
+# PR을 열 수 있는 저장소와 바꿀 수 있는 경로. 저장소는 exec.lists.pr_repos에도 적음
 [[exec.open_pr]]
 repo = "example-org/example-repo"
 base = "main"

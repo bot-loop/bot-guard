@@ -473,6 +473,88 @@
   },
   {
     "api_version": "action_type.v1",
+    "id": "dismiss_review_comment",
+    "version": "e2dcb7b972a77f8c",
+    "description": "게시한 리뷰를 철회한다",
+    "owner_team": "team:devex",
+    "risk": "low",
+    "executor": "guard",
+    "target": {
+      "param": "pr",
+      "object_type": "PullRequest"
+    },
+    "parameters": [
+      {
+        "name": "pr",
+        "type": "object_ref",
+        "object_types": [
+          "PullRequest"
+        ],
+        "required": true
+      },
+      {
+        "name": "review_id",
+        "type": "string",
+        "max_bytes": 64,
+        "required": true
+      }
+    ],
+    "proposers": {
+      "roles": [
+        "member"
+      ]
+    },
+    "validation": [
+      {
+        "id": "review_of_pr",
+        "rule": {
+          "name": "review_of_pr",
+          "args": {
+            "review_id": "review_id",
+            "pr": "pr"
+          }
+        },
+        "stages": [
+          "propose",
+          "sign"
+        ],
+        "message": "봇이 그 PR에 올린 리뷰가 아님"
+      }
+    ],
+    "submission": {
+      "approvals": 1,
+      "approver_roles": [
+        "member"
+      ],
+      "role_scope": "target_owner",
+      "distinct": true,
+      "self_approval": "forbid",
+      "bind_sha": "none",
+      "expires_in": 86400
+    },
+    "effect": {
+      "handler": "dismiss_review_comment",
+      "idempotency_key": "proposal_id",
+      "readback": "required"
+    },
+    "ontology_edits": [],
+    "revert": {
+      "kind": "none"
+    },
+    "limits": {
+      "per_target_open_proposals": 1,
+      "per_day": 50
+    },
+    "audit": {
+      "sensitive_params": [],
+      "record": [
+        "pr",
+        "review_id"
+      ]
+    }
+  },
+  {
+    "api_version": "action_type.v1",
     "id": "mute_alert",
     "version": "41ebe215fcd35f36",
     "description": "알림 규칙 하나를 정한 시간 동안 음소거한다",
@@ -609,6 +691,259 @@
         "alert",
         "matchers",
         "duration"
+      ]
+    }
+  },
+  {
+    "api_version": "action_type.v1",
+    "id": "mute_alert",
+    "version": "d0fba6d3dcb440c4",
+    "description": "알림 규칙 하나를 정한 시간 동안 음소거한다",
+    "owner_team": "team:platform",
+    "risk": "medium",
+    "executor": "guard",
+    "target": {
+      "param": "alert",
+      "object_type": "Alert"
+    },
+    "parameters": [
+      {
+        "name": "alert",
+        "type": "object_ref",
+        "object_types": [
+          "Alert"
+        ],
+        "required": true
+      },
+      {
+        "name": "matchers",
+        "type": "string_list",
+        "max_items": 16,
+        "max_item_bytes": 256,
+        "required": true
+      },
+      {
+        "name": "duration",
+        "type": "duration",
+        "max": 604800,
+        "required": true
+      },
+      {
+        "name": "reason",
+        "type": "string",
+        "max_bytes": 2048,
+        "required": true
+      }
+    ],
+    "proposers": {
+      "bots": [
+        "ops-board"
+      ],
+      "roles": [
+        "oncall"
+      ]
+    },
+    "validation": [
+      {
+        "id": "single_alert",
+        "rule": {
+          "name": "matchers_single_alert",
+          "args": {
+            "matchers": "matchers",
+            "alert": "alert"
+          }
+        },
+        "stages": [
+          "propose",
+          "sign"
+        ],
+        "message": "매처가 알림 규칙 하나에만 맞지 않음"
+      },
+      {
+        "id": "slo_needs_incident",
+        "rule": {
+          "name": "slo_alert_has_incident",
+          "args": {
+            "alert": "alert"
+          }
+        },
+        "stages": [
+          "propose",
+          "sign"
+        ],
+        "message": "tier 1 SLO 호출 알림은 열린 장애가 있을 때만 음소거할 수 있음"
+      },
+      {
+        "id": "active_mutes",
+        "rule": {
+          "name": "active_mutes_max",
+          "args": {
+            "alert": "alert",
+            "max": 20
+          }
+        },
+        "stages": [
+          "propose",
+          "sign"
+        ],
+        "message": "팀의 동시 음소거가 20개를 넘음"
+      }
+    ],
+    "submission": {
+      "approvals": 1,
+      "approver_roles": [
+        "oncall"
+      ],
+      "role_scope": "target_owner",
+      "distinct": true,
+      "self_approval": "forbid",
+      "bind_sha": "none",
+      "expires_in": 3600
+    },
+    "effect": {
+      "handler": "mute_alert",
+      "idempotency_key": "proposal_id",
+      "readback": "required"
+    },
+    "ontology_edits": [
+      {
+        "create": "Mute",
+        "set": {
+          "scope": {
+            "param": "matchers"
+          },
+          "until": {
+            "now_plus": "duration"
+          },
+          "reason": {
+            "param": "reason"
+          }
+        }
+      },
+      {
+        "link": "mute_of",
+        "from": {
+          "created": "Mute"
+        },
+        "to": {
+          "param": "alert"
+        }
+      }
+    ],
+    "revert": {
+      "kind": "action_and_expiry",
+      "action": "unmute_alert"
+    },
+    "limits": {
+      "per_target_open_proposals": 1,
+      "per_day": 50
+    },
+    "audit": {
+      "sensitive_params": [],
+      "record": [
+        "alert",
+        "matchers",
+        "duration"
+      ]
+    }
+  },
+  {
+    "api_version": "action_type.v1",
+    "id": "open_pr",
+    "version": "a1650f9d1a11a2b2",
+    "description": "허용한 저장소에 파일 변경을 담은 PR을 연다",
+    "owner_team": "team:devex",
+    "risk": "medium",
+    "executor": "guard",
+    "target": {
+      "param": "repo",
+      "object_type": "PullRequest",
+      "creates": true
+    },
+    "parameters": [
+      {
+        "name": "repo",
+        "type": "string",
+        "max_bytes": 200,
+        "required": true
+      },
+      {
+        "name": "base",
+        "type": "string",
+        "max_bytes": 200,
+        "required": true
+      },
+      {
+        "name": "title",
+        "type": "string",
+        "max_bytes": 480,
+        "required": true
+      },
+      {
+        "name": "body",
+        "type": "attachment",
+        "max_bytes": 65536,
+        "required": true
+      },
+      {
+        "name": "changes",
+        "type": "attachment",
+        "max_bytes": 262144,
+        "required": true
+      }
+    ],
+    "proposers": {
+      "roles": [
+        "member"
+      ]
+    },
+    "validation": [
+      {
+        "id": "repo_allowed",
+        "rule": {
+          "name": "in_config",
+          "args": {
+            "param": "repo",
+            "config": "config.pr_repos"
+          }
+        },
+        "stages": [
+          "propose",
+          "sign",
+          "execute"
+        ],
+        "message": "PR을 열 수 있는 저장소가 아님"
+      }
+    ],
+    "submission": {
+      "approvals": 1,
+      "approver_roles": [
+        "member"
+      ],
+      "role_scope": "target_owner",
+      "distinct": true,
+      "self_approval": "forbid",
+      "bind_sha": "repo_head",
+      "expires_in": 86400
+    },
+    "effect": {
+      "handler": "open_pr",
+      "idempotency_key": "proposal_id",
+      "readback": "required"
+    },
+    "ontology_edits": [],
+    "revert": {
+      "kind": "none"
+    },
+    "limits": {
+      "per_target_open_proposals": 10,
+      "per_day": 20
+    },
+    "audit": {
+      "sensitive_params": [],
+      "record": [
+        "repo",
+        "base"
       ]
     }
   },
@@ -1092,6 +1427,99 @@
       "record": [
         "ip_block",
         "cause"
+      ]
+    }
+  },
+  {
+    "api_version": "action_type.v1",
+    "id": "unmute_alert",
+    "version": "096bbde2c5bc3eec",
+    "description": "알림 음소거를 만료 전에 해제한다",
+    "owner_team": "team:platform",
+    "risk": "medium",
+    "executor": "guard",
+    "target": {
+      "param": "alert",
+      "object_type": "Alert"
+    },
+    "parameters": [
+      {
+        "name": "alert",
+        "type": "object_ref",
+        "object_types": [
+          "Alert"
+        ],
+        "required": true
+      },
+      {
+        "name": "mute",
+        "type": "object_ref",
+        "object_types": [
+          "Mute"
+        ],
+        "required": true
+      }
+    ],
+    "proposers": {
+      "roles": [
+        "oncall"
+      ]
+    },
+    "validation": [
+      {
+        "id": "mute_of_alert",
+        "rule": {
+          "name": "mute_of_alert",
+          "args": {
+            "mute": "mute",
+            "alert": "alert"
+          }
+        },
+        "stages": [
+          "propose",
+          "sign"
+        ],
+        "message": "그 알림에 건 음소거가 아님"
+      }
+    ],
+    "submission": {
+      "approvals": 1,
+      "approver_roles": [
+        "oncall"
+      ],
+      "role_scope": "target_owner",
+      "distinct": true,
+      "self_approval": "forbid",
+      "bind_sha": "none",
+      "expires_in": 3600
+    },
+    "effect": {
+      "handler": "unmute_alert",
+      "idempotency_key": "proposal_id",
+      "readback": "required"
+    },
+    "ontology_edits": [
+      {
+        "update": "mute",
+        "set": {
+          "until": {
+            "now": true
+          }
+        }
+      }
+    ],
+    "revert": {
+      "kind": "none"
+    },
+    "limits": {
+      "per_target_open_proposals": 1,
+      "per_day": 50
+    },
+    "audit": {
+      "sensitive_params": [],
+      "record": [
+        "alert",
+        "mute"
       ]
     }
   },

@@ -370,11 +370,15 @@ mod tests {
                 ("close_issue", "4f39ec8b744ccb03"),
                 ("create_issue", "6aa4853a8d67f1db"),
                 ("dismiss_review_comment", "1eaf00b1826a0550"),
+                ("dismiss_review_comment", "e2dcb7b972a77f8c"),
                 ("mute_alert", "41ebe215fcd35f36"),
+                ("mute_alert", "d0fba6d3dcb440c4"),
+                ("open_pr", "a1650f9d1a11a2b2"),
                 ("post_review_comment", "a664643c393e7804"),
                 ("promote_deploy", "8656ea2b88206f7f"),
                 ("rollback_deploy", "253a0d6b2ac8e359"),
                 ("unblock_ip", "a85fe978a9feedc4"),
+                ("unmute_alert", "096bbde2c5bc3eec"),
                 ("unmute_alert", "561771edf39ae4f2"),
             ]
         );

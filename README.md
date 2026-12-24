@@ -495,13 +495,16 @@ public_key = "<base64url 무패딩 32바이트>"
 
 ### GitHub 핸들러
 
-`create_issue`와 `open_pr`이 있다. 계약은 `docs/design/v0.1-executor.md`의 #7 절. `open_pr`은 `ontology`에 정의가 없어 아직 허용 목록에 적을 수 없다.
+`create_issue`와 `open_pr`이 있다. 계약은 `docs/design/v0.1-executor.md`의 #7 절. `open_pr`을 허용 목록에 적으려면 저장소를 `exec.lists.pr_repos`에도 적는다.
 
 ```toml
 [exec.github]
 base_url = "https://api.github.com"
 login = "example-bot"
 token_file = "/run/bot-guard/github-write-token"
+
+[exec.lists]
+pr_repos = ["example-org/example-repo"]
 
 [[exec.open_pr]]
 repo = "example-org/example-repo"
@@ -514,6 +517,7 @@ paths = ["docs/", "README.md"]
 | `github.base_url` | `https://<호스트>[:포트]` 또는 `http://127.0.0.1:<포트>` |
 | `github.login` | 토큰의 계정. 앱이면 끝에 `[bot]`. 되읽은 작성자와 대소문자까지 비교하므로 GitHub에 저장된 표기로 적음 |
 | `github.token_file` | 절대 경로. 내용과 권한은 「도구 프록시」의 토큰 파일 규칙. 호출마다 다시 읽음 |
+| `lists.pr_repos` | `open_pr` 정의의 `repo_allowed` 규칙이 읽는 저장소 목록. 없으면 `list_missing`, 목록 밖 저장소는 `validation:repo_allowed` |
 | `open_pr` | 0~64개. `(repo, base)`가 겹치지 않음 |
 | `open_pr.paths` | 1~64개. `/`로 끝나면 그 아래 전부, 아니면 파일 하나 |
 
