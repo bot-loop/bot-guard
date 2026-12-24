@@ -6,6 +6,7 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -31,15 +32,7 @@ impl Upstream {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
-                let mut head = Vec::new();
-                let mut chunk = [0u8; 4096];
-                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-                    match stream.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => head.extend_from_slice(&chunk[..n]),
-                    }
-                }
-                let head = String::from_utf8_lossy(&head).into_owned();
+                let head = read_head(&mut stream);
                 log.lock().unwrap().push(head.clone());
                 // 프록시가 상한에서 먼저 끊으면 쓰기가 실패한다
                 let _ = stream.write_all(&respond(&head));
@@ -54,6 +47,51 @@ impl Upstream {
 
     fn requests(&self) -> Vec<String> {
         self.seen.lock().unwrap().clone()
+    }
+}
+
+fn read_head(stream: &mut TcpStream) -> String {
+    let mut head = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => head.extend_from_slice(&chunk[..n]),
+        }
+    }
+    String::from_utf8_lossy(&head).into_owned()
+}
+
+/// 요청을 받기만 하고 답은 테스트가 고른 때에 하는 상류.
+struct HeldUpstream {
+    port: u16,
+    calls: mpsc::Receiver<(String, TcpStream)>,
+}
+
+impl HeldUpstream {
+    fn new() -> HeldUpstream {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (sender, calls) = mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let head = read_head(&mut stream);
+                if sender.send((head, stream)).is_err() {
+                    return;
+                }
+            }
+        });
+        HeldUpstream { port, calls }
+    }
+
+    fn server(&self, dir: &Dir) -> Server {
+        dir.token(TOKEN, 0o600);
+        Server::spawn(command(&dir.config(self.port), "127.0.0.1:0"))
+    }
+
+    fn next(&self) -> (String, TcpStream) {
+        self.calls.recv_timeout(WAIT).unwrap()
     }
 }
 
@@ -1132,12 +1170,23 @@ fn mcp_command(args: &[&str]) -> Command {
     command
 }
 
-fn mcp_request(method: &str, mut params: Value) -> String {
+fn mcp_request(method: &str, params: Value) -> String {
+    mcp_request_with_id(json!("r"), method, params)
+}
+
+/// 번호가 `id`이고 인자의 `number`도 `id`인 `tools/call`.
+fn numbered_call(id: u64) -> String {
+    let args = json!({"repo": "org/repo", "number": id, "ref": "main"});
+    let params = json!({"name": "get_item", "arguments": args});
+    mcp_request_with_id(json!(id), "tools/call", params)
+}
+
+fn mcp_request_with_id(id: Value, method: &str, mut params: Value) -> String {
     params["_meta"] = json!({
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
         "io.modelcontextprotocol/clientCapabilities": {},
     });
-    json!({"jsonrpc": "2.0", "id": "r", "method": method, "params": params}).to_string()
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string()
 }
 
 fn item_args(repo: &str) -> Value {
@@ -1374,6 +1423,131 @@ fn mcp_errors_are_tool_results() {
     assert_eq!(error["code"], "rate_limited", "{error}");
     assert!(error["retry_after_seconds"].is_u64(), "{error}");
     assert_eq!(upstream.requests().len(), 1);
+}
+
+/// 상류가 첫 호출을 붙들고 있는 동안 뒤의 호출과 다른 요청에 답한다.
+#[test]
+fn mcp_later_call_does_not_wait() {
+    let upstream = HeldUpstream::new();
+    let dir = Dir::new("mcp-later");
+    let server = upstream.server(&dir);
+    let mut mcp = Mcp::start(&server);
+    mcp.write(&numbered_call(1));
+    let (head, mut first) = upstream.next();
+    assert!(head.contains("recursive=1 "), "{head}");
+
+    mcp.write(&numbered_call(2));
+    let (head, mut second) = upstream.next();
+    assert!(head.contains("recursive=2 "), "{head}");
+    second.write_all(&ok(b"second")).unwrap();
+    let reply = mcp.reply();
+    assert_eq!(reply["id"], 2, "{reply}");
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(mcp.list().len(), 1);
+
+    first.write_all(&ok(b"first")).unwrap();
+    let reply = mcp.reply();
+    assert_eq!(reply["id"], 1, "{reply}");
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("\nfirst\n"), "{text}");
+}
+
+/// 여덟을 넘은 호출은 거부하지 않고 앞의 호출 하나가 끝난 뒤에 보낸다.
+#[test]
+fn mcp_concurrent_calls_are_capped() {
+    let upstream = HeldUpstream::new();
+    let dir = Dir::new("mcp-cap");
+    let server = upstream.server(&dir);
+    let mut mcp = Mcp::start(&server);
+    for id in 1..=10 {
+        mcp.write(&numbered_call(id));
+    }
+    let mut held: Vec<TcpStream> = (0..8).map(|_| upstream.next().1).collect();
+    let over = upstream.calls.recv_timeout(Duration::from_millis(500));
+    assert!(over.is_err(), "아홉째 호출이 상류에 닿음");
+
+    let mut answered = Vec::new();
+    for _ in 0..2 {
+        held.remove(0).write_all(&ok(b"{}")).unwrap();
+        answered.push(mcp.reply());
+        held.push(upstream.next().1);
+    }
+    for mut stream in held {
+        stream.write_all(&ok(b"{}")).unwrap();
+        answered.push(mcp.reply());
+    }
+    let mut ids: Vec<u64> = answered
+        .iter()
+        .map(|reply| {
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+            reply["id"].as_u64().unwrap()
+        })
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, (1..=10).collect::<Vec<_>>());
+}
+
+/// 표준 입력이 닫혀도 이미 받은 호출의 답을 보낸 뒤에 끝난다.
+#[test]
+fn mcp_answers_received_calls_before_exit() {
+    let upstream = HeldUpstream::new();
+    let dir = Dir::new("mcp-drain");
+    let server = upstream.server(&dir);
+    let mut mcp = Mcp::start(&server);
+    mcp.write(&numbered_call(1));
+    mcp.write(&numbered_call(2));
+    let held = [upstream.next().1, upstream.next().1];
+    mcp.stdin = None;
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(mcp.child.try_wait().unwrap(), None);
+    for mut stream in held {
+        stream.write_all(&ok(b"{}")).unwrap();
+        assert_eq!(mcp.reply()["result"]["isError"], false);
+    }
+    assert_eq!(mcp.stop(), (Some(0), String::new()));
+}
+
+/// 클라이언트가 답을 읽지 않으면 호출을 더 보내지 않고 요청도 더 읽지 않는다.
+/// 답과 요청을 메모리에 쌓지 않는다.
+#[test]
+fn mcp_unread_replies_stop_calls() {
+    const CALLS: u64 = 25;
+    // 답 하나가 파이프 버퍼(65536바이트)보다 크다
+    let upstream = Upstream::fixed(ok(&[b'a'; 70_000]));
+    let dir = Dir::new("mcp-unread");
+    let server = Server::start(&dir, &upstream);
+    let mut child = mcp_command(&["--connect", &server.address])
+        .env_remove("HTTP_PROXY")
+        .env_remove("http_proxy")
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let written = Arc::new(AtomicU64::new(0));
+    let count = written.clone();
+    let writer = std::thread::spawn(move || {
+        for id in 1..=CALLS {
+            // JSON 뒤의 공백은 해석에 영향이 없다
+            let line = format!("{:<60000}\n", numbered_call(id));
+            stdin.write_all(line.as_bytes()).unwrap();
+            count.store(id, Ordering::SeqCst);
+        }
+    });
+    // 쓰다 멈춘 답 하나와 쓰기를 기다리는 답 여덟
+    let deadline = Instant::now() + WAIT;
+    while upstream.requests().len() < 9 {
+        assert!(Instant::now() < deadline, "{}", upstream.requests().len());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(upstream.requests().len(), 9);
+    // 처리한 아홉, 자리를 기다리는 하나, 파이프와 읽기 버퍼에 든 것
+    let read = written.load(Ordering::SeqCst);
+    assert!(read < 15, "{read}");
+
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    assert_eq!(stdout.lines().map(Result::unwrap).count() as u64, CALLS);
+    writer.join().unwrap();
+    assert_eq!(exit_code(&mut child), Some(0));
 }
 
 #[test]
