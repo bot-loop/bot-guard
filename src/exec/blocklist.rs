@@ -367,6 +367,9 @@ mod tests {
             let new = entry(&format!("198.51.100.{i}/32"), NOW + 1, &format!("p{i}"));
             assert_eq!(dir.list().add(&new, NOW), Ok(()), "{gid}");
             assert_eq!(fs::metadata(dir.path()).unwrap().gid(), gid);
+            // 만료 정리도 파일을 새로 쓴다
+            assert_eq!(clean(&dir.list(), NOW + 1), Ok(1), "{gid}");
+            assert_eq!(fs::metadata(dir.path()).unwrap().gid(), gid);
         }
     }
 
@@ -531,6 +534,41 @@ mod tests {
         assert_eq!(dir.list().add(&new, NOW), not_applied("blocklist_io"));
         assert!(!elsewhere.exists());
         assert_eq!(dir.text(), EMPTY);
+    }
+
+    #[test]
+    fn cleanup_refuses_links() {
+        let expired = file_of(&[entry("198.51.100.7/32", NOW, "expired")]);
+        let dir = Dir::new("cleanup-link", &expired);
+        let real = dir.0.join("real.json");
+        fs::rename(dir.path(), &real).unwrap();
+        symlink(&real, dir.path()).unwrap();
+        assert_eq!(clean(&dir.list(), NOW), Err("blocklist_io"));
+        assert_eq!(fs::read_to_string(&real).unwrap(), expired);
+        assert!(fs::symlink_metadata(dir.path()).unwrap().is_symlink());
+    }
+
+    /// 실행 기록과 표준 오류에서 본 코드를 설계 문서의 표에서 찾을 수 있어야 한다.
+    #[test]
+    fn codes_are_in_design_doc() {
+        let doc = include_str!("../../docs/design/v0.1-executor.md");
+        let (_, rest) = doc.split_once("### 차단 목록의 거부 코드\n").unwrap();
+        let (section, _) = rest.split_once("\n### ").unwrap();
+        let listed: BTreeSet<&str> = section
+            .lines()
+            .filter_map(|line| line.strip_prefix("| `")?.split_once("` |"))
+            .map(|(code, _)| code)
+            .collect();
+        let errors = [
+            BlocklistError::Missing,
+            BlocklistError::Malformed,
+            BlocklistError::TooLarge,
+            BlocklistError::Busy,
+            BlocklistError::Io,
+        ];
+        let mut want = BTreeSet::from(["already_blocked", "proposal_exists", "readback_mismatch"]);
+        want.extend(errors.map(BlocklistError::code));
+        assert_eq!(listed, want);
     }
 
     #[test]
