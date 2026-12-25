@@ -21,6 +21,8 @@ const CREATED_BY: &str = "bot-guard";
 const MAX_DURATION_SECS: i64 = 604_800;
 /// 남은 시간이 이보다 짧으면 넣지 않는다.
 const MIN_LEFT_SECS: i64 = 60;
+/// Alertmanager는 지난 `startsAt`을 자기 시각으로 바꾼다. 그 시계가 앞선 만큼은 이 값까지 받는다.
+const START_SKEW_SECS: i64 = 60;
 
 pub(super) struct MuteAlert {
     api: Api,
@@ -129,6 +131,7 @@ struct Silence {
     id: String,
     status: Status,
     matchers: Vec<Matcher>,
+    starts_at: String,
     ends_at: String,
     created_by: String,
     comment: String,
@@ -191,7 +194,8 @@ impl MuteAlert {
     fn observe(&self, approval: &Approval) -> Result<Observation, String> {
         let mute = Mute::read(approval)?;
         let silences: Vec<Silence> = self.api.get(SILENCES)?;
-        let ended = (self.now)() >= mute.ends_at.as_second();
+        let now = (self.now)();
+        let ended = now >= mute.ends_at.as_second();
         let found: Vec<&Silence> = silences
             .iter()
             .filter(|s| s.created_by == CREATED_BY)
@@ -205,8 +209,9 @@ impl MuteAlert {
                 Ok(Observation::Absent)
             };
         };
+        let starts_at = silence.starts_at.parse::<Timestamp>();
         let ends_at = silence.ends_at.parse::<Timestamp>();
-        let (true, Ok(ends_at)) = (is_uuid(&silence.id), ends_at) else {
+        let (true, Ok(starts_at), Ok(ends_at)) = (is_uuid(&silence.id), starts_at, ends_at) else {
             return Err("response_malformed".into());
         };
         let external_ref = format!("silence:{}", silence.id);
@@ -218,6 +223,11 @@ impl MuteAlert {
             "ends_at"
         } else if silence.status.state == State::Expired && !ended {
             "expired_early"
+        } else if silence.status.state == State::Pending
+            || starts_at.as_second() > now.saturating_add(START_SKEW_SECS)
+        {
+            // 시작하면 걸릴 음소거라 실패로도 정하지 않는다. 다음 되읽기가 확정한다
+            return Err("not_started".into());
         } else {
             return Ok(Observation::Applied { external_ref });
         };
@@ -553,6 +563,44 @@ mod tests {
     }
 
     #[test]
+    fn pending_is_undetermined_until_active() {
+        let mock = Mock::new("mute-pending");
+        let mut pending = silence();
+        pending["status"]["state"] = json!("pending");
+        mock.on(GET, 200, &json!([pending]));
+        // startsAt이 지났거나 끝 시각이 지나도 Alertmanager가 시작했다고 답할 때까지 기다린다
+        for now in [APPROVED_AT + 10, APPROVED_AT + 3600, END] {
+            let got = handler(&mock, now).readback(&mute());
+            assert_eq!(got, undetermined("not_started"), "{now}");
+        }
+        // 내용이 다르면 시작 전이라도 실패다
+        let mut wrong = pending;
+        wrong["endsAt"] = json!("2027-01-15T10:00:01Z");
+        mock.on(GET, 200, &json!([wrong]));
+        let handler = handler(&mock, APPROVED_AT + 10);
+        assert_eq!(handler.readback(&mute()), mismatch("ends_at"));
+        mock.on(GET, 200, &json!([silence()]));
+        assert_eq!(handler.readback(&mute()), applied());
+    }
+
+    #[test]
+    fn future_start_is_undetermined() {
+        let mock = Mock::new("mute-future");
+        // Alertmanager 시계가 60초까지 앞선 것은 받는다
+        let handler = handler(&mock, APPROVED_AT + 10);
+        for (starts_at, want) in [
+            ("2027-01-15T08:01:10.999Z", applied()),
+            ("2027-01-15T08:01:11Z", undetermined("not_started")),
+            ("2027-01-15T09:00:00Z", undetermined("not_started")),
+        ] {
+            let mut listed = silence();
+            listed["startsAt"] = json!(starts_at);
+            mock.on(GET, 200, &json!([listed]));
+            assert_eq!(handler.readback(&mute()), want, "{starts_at}");
+        }
+    }
+
+    #[test]
     fn missing_after_end_is_undetermined() {
         let mock = Mock::new("mute-missing");
         mock.on(GET, 200, &json!([]));
@@ -582,6 +630,8 @@ mod tests {
             ("id", json!(ID.replace('f', "g"))),
             ("id", json!(format!("{ID}0"))),
             ("endsAt", json!("내일")),
+            ("startsAt", json!("내일")),
+            ("startsAt", json!(null)),
             ("status", json!({ "state": "unknown" })),
         ] {
             let mut wrong = silence();
