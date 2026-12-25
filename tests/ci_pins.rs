@@ -68,6 +68,20 @@ fn cargo_deny_runs_on_schedule() {
     assert!(scheduled);
 }
 
+/// `/tmp`를 읽기로 연 정책의 거부는 빌드 디렉터리가 `/tmp` 아래일 때만 홈과 겹칠 수 있다.
+#[test]
+fn ci_tests_under_tmp_build_dir() {
+    let ci = read(".github/workflows/ci.yml");
+    let mut lines = ci.lines().skip_while(|line| {
+        *line
+            != "      - run: CARGO_TARGET_DIR=/tmp/bot-guard-target cargo test --all-targets --locked"
+    });
+    assert!(lines.next().is_some(), "/tmp 아래 빌드로 도는 단계가 없음");
+    // 다음 줄이 새 단계여야 `if`나 `continue-on-error`가 붙지 않은 것이다
+    let next = lines.next().unwrap_or("      - ");
+    assert!(next.starts_with("      - "), "{next}");
+}
+
 #[test]
 fn verification_order_includes_cargo_deny() {
     let agents = read("AGENTS.md");

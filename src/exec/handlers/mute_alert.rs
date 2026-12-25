@@ -427,6 +427,23 @@ mod tests {
         }
     }
 
+    /// 시계가 `Timestamp`의 하한 아래면 만료 검사는 통과하므로 `startsAt`을 만들 때 거부한다.
+    #[test]
+    fn clock_below_timestamp_range_is_refused() {
+        let mock = Mock::new("mute-clock");
+        mock.on(POST, 200, &json!({ "silenceID": ID }));
+        let min = Timestamp::MIN.as_second();
+        for now in [min - 1, i64::MIN] {
+            let got = handler(&mock, now).execute(&mute(), &Attachments::none());
+            let refused = ExecuteError::NotApplied("clock_range".into());
+            assert_eq!(got, Err(refused), "{now}");
+        }
+        assert!(mock.log().is_empty());
+        let got = handler(&mock, min).execute(&mute(), &Attachments::none());
+        assert_eq!(got, Ok(()));
+        assert_eq!(mock.log(), [POST]);
+    }
+
     #[test]
     fn matcher_table() {
         let mock = Mock::new("mute-matchers");
