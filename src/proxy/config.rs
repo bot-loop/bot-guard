@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::allow::{self, Endpoint, is_segment};
+use crate::parse_error::{self, nth};
 use crate::sandbox::Refusal;
 
 const MAX_CONFIG_BYTES: usize = 65536;
@@ -204,16 +205,11 @@ pub(super) fn read_file(path: &Path) -> Result<Vec<u8>, Refusal> {
     Ok(bytes)
 }
 
-/// `toml`의 `Display`는 원문 줄을 함께 찍으므로 줄 번호와 메시지만 옮긴다.
 fn malformed(source: &str, error: &toml::de::Error) -> Refusal {
-    let line = error.span().map_or(0, |span| {
-        source.as_bytes()[..span.start.min(source.len())]
-            .iter()
-            .filter(|&&b| b == b'\n')
-            .count()
-            + 1
-    });
-    Refusal::new("config_malformed", format!("{line}행: {}", error.message()))
+    Refusal::new(
+        "config_malformed",
+        parse_error::describe("프록시 설정", source, error),
+    )
 }
 
 /// serde는 필드 순서대로 담은 배열도 구조체로 해석해 필드 이름 검사를 건너뛴다.
@@ -263,13 +259,11 @@ impl Config {
             return Err(Refusal::new("config_upstream", "상류가 없습니다"));
         }
         let mut upstreams = BTreeMap::new();
-        for (name, raw) in raw.upstreams {
-            let bad = |why: &str| Refusal::new("config_upstream", format!("{name}: {why}"));
+        // 토큰을 이름 자리에 적었을 수 있어 이름 대신 자리를 적는다
+        for (i, (name, raw)) in raw.upstreams.into_iter().enumerate() {
+            let bad = |why: &str| bad_upstream(i, why);
             if !is_name(&name) {
-                return Err(Refusal::new(
-                    "config_upstream",
-                    "상류 이름 규칙에 맞지 않습니다",
-                ));
+                return Err(bad("상류 이름 규칙에 맞지 않습니다"));
             }
             if !is_base_url(&raw.base_url) {
                 return Err(bad("base_url 규칙에 맞지 않습니다"));
@@ -296,15 +290,13 @@ impl Config {
             return Err(Refusal::new("config_tool", "도구가 없습니다"));
         }
         let mut tools = BTreeMap::new();
-        for raw in raw.tools {
+        for (i, raw) in raw.tools.into_iter().enumerate() {
+            let bad =
+                |why: &str| Refusal::new("config_tool", format!("{}: {why}", nth("tools", i)));
             if !is_name(&raw.name) {
-                return Err(Refusal::new(
-                    "config_tool",
-                    "도구 이름 규칙에 맞지 않습니다",
-                ));
+                return Err(bad("도구 이름 규칙에 맞지 않습니다"));
             }
             let name = raw.name.clone();
-            let bad = |why: &str| Refusal::new("config_tool", format!("{name}: {why}"));
             let Some(upstream) = upstreams.get(&raw.upstream) else {
                 return Err(bad("없는 상류입니다"));
             };
@@ -312,18 +304,15 @@ impl Config {
             if tool.endpoint.raw_only && upstream.accept != allow::RAW {
                 return Err(bad("파일 조회 상류의 accept는 원문 형식이어야 합니다"));
             }
-            if tools.insert(name.clone(), tool).is_some() {
+            if tools.insert(name, tool).is_some() {
                 return Err(bad("도구 이름이 겹칩니다"));
             }
         }
-        if let Some(name) = upstreams
+        if let Some(i) = upstreams
             .keys()
-            .find(|name| !tools.values().any(|t: &Tool| &t.upstream == *name))
+            .position(|name| !tools.values().any(|t: &Tool| &t.upstream == name))
         {
-            return Err(Refusal::new(
-                "config_upstream",
-                format!("{name}: 쓰는 도구가 없습니다"),
-            ));
+            return Err(bad_upstream(i, "쓰는 도구가 없습니다"));
         }
         Ok(Config {
             limits,
@@ -353,6 +342,14 @@ impl Config {
             .iter()
             .map(|(name, u)| (name.as_str(), u.token_file.as_path()))
     }
+}
+
+/// `i`는 이름순. 해석한 표에는 파일에 적은 순서가 남지 않는다.
+fn bad_upstream(i: usize, why: &str) -> Refusal {
+    Refusal::new(
+        "config_upstream",
+        format!("{}: {why}", nth("upstreams 이름순", i)),
+    )
 }
 
 fn limits(raw: &RawLimits) -> Result<Limits, Refusal> {
@@ -1193,16 +1190,89 @@ args = {}
         );
     }
 
+    const TOKEN: &str = "ghs_FAKEFAKEFAKEFAKE";
+
     #[test]
-    fn error_does_not_echo_source() {
-        let secret = "ghs_FAKEFAKEFAKEFAKE";
-        for source in [
-            edited("accept =", &format!("token = \"{secret}\"\naccept =")),
-            edited("accept =", &format!("token = \"{secret}\naccept =")),
+    fn parse_error_has_line_and_no_input() {
+        for (from, to, kind) in [
+            ("accept =", "TOKEN = 1\naccept =", "모르는 키입니다"),
+            ("accept =", "token = \"TOKEN\"\naccept =", "모르는 키입니다"),
+            (
+                "body_bytes = 49152",
+                "body_bytes = \"TOKEN\"",
+                "값의 타입이 다릅니다",
+            ),
+            (
+                "accept =",
+                "token = \"TOKEN\naccept =",
+                "문법이나 값이 올바르지 않습니다",
+            ),
+            (
+                "accept =",
+                "TOKEN\naccept =",
+                "문법이나 값이 올바르지 않습니다",
+            ),
         ] {
+            let source = edited(from, &to.replace("TOKEN", TOKEN));
+            let line = 1 + source.lines().position(|l| l.contains(TOKEN)).unwrap();
             let refusal = Config::parse(source.as_bytes()).unwrap_err();
             assert_eq!(refusal.code, "config_malformed");
-            assert!(!refusal.to_string().contains(secret), "{refusal}");
+            assert_eq!(
+                refusal.detail,
+                format!("프록시 설정 {line}행: {kind}"),
+                "{to}"
+            );
+        }
+        // `kind`로 갈리는 표 안의 오류는 그 표의 머리 줄을 가리킨다
+        let head = "[tools.args.number]\nkind = \"integer\"\n";
+        let source = edited(head, &format!("{head}{TOKEN} = 1\n"));
+        let line = 1 + source
+            .lines()
+            .position(|l| l == "[tools.args.number]")
+            .unwrap();
+        let refusal = Config::parse(source.as_bytes()).unwrap_err();
+        assert_eq!(
+            refusal.detail,
+            format!("프록시 설정 {line}행: 모르는 키입니다")
+        );
+    }
+
+    #[test]
+    fn value_error_has_position_and_no_input() {
+        // 소문자만 있는 토큰은 이름 규칙을 통과한다
+        let name = "ghs_fakefakefakefake";
+        let upstream = |name: &str| {
+            format!(
+                "[upstreams.{name}]\nbase_url = \"https://a.example.com\"\n\
+                 token_file = \"/t\"\naccept = \"a\"\n\n[[tools]]\n"
+            )
+        };
+        let bad_url = upstream(name).replace("https:", "ftp:");
+        for (from, to, want) in [
+            ("[[tools]]\n", upstream(name), "upstreams 이름순 1번째: "),
+            ("[[tools]]\n", upstream(TOKEN), "upstreams 이름순 1번째: "),
+            ("[[tools]]\n", bad_url, "upstreams 이름순 1번째: "),
+            (
+                "name = \"github_get_issue\"",
+                format!("name = \"{TOKEN}\""),
+                "tools 1번째: ",
+            ),
+            (
+                "name = \"github_get_issue\"\ndescription = \"",
+                format!("name = \"{name}\"\ndescription = \"\\n"),
+                "tools 1번째: ",
+            ),
+            (
+                "upstream = \"github\"",
+                format!("upstream = \"{TOKEN}\""),
+                "tools 1번째: ",
+            ),
+        ] {
+            let text = Config::parse(edited(from, &to).as_bytes())
+                .unwrap_err()
+                .to_string();
+            assert!(text.contains(want), "{to}: {text}");
+            assert!(!text.contains("ghs_"), "{text}");
         }
     }
 }

@@ -671,13 +671,14 @@ fn startup_refusals() {
     for line in [
         format!("token = \"{NEW_TOKEN}\""),
         format!("token = \"{NEW_TOKEN}"),
+        format!("{NEW_TOKEN} = 1"),
     ] {
         write("leak.toml", &format!("{config}{line}\n"));
         for command in [RUN, RECONCILE, CLEANUP] {
             let output = setup.exec(&command.replace("guard.toml", "leak.toml"));
             assert_eq!(refused(&output), "config_malformed", "{command}");
             let text = stderr(&output);
-            assert!(text.contains(&format!("line {number}, ")), "{text}");
+            assert!(text.contains(&format!("guard.toml {number}행: ")), "{text}");
             assert!(!text.contains(&line), "{text}");
             assert!(!text.contains(NEW_TOKEN), "{text}");
             assert_eq!(output.stdout, b"");

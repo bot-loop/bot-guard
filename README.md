@@ -42,6 +42,7 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 | `.github/workflows/deny.yml` | 의존성 검사(PR, main push, 매일) | 있음 |
 | `deny.toml` | cargo-deny 설정(라이선스, 취약점 공지, 출처, 중복 버전) | 있음 |
 | `src/lib.rs` | 크레이트 루트 | 있음 |
+| `src/parse_error.rs` | 정책 파일, `guard.toml`, 프록시 설정의 해석 오류 문구 | 있음 |
 | `src/token.rs` | 토큰 파일 읽기. 프록시와 실행기가 함께 씀 | 있음 |
 | `src/approval/` | 승인 문서 해석과 ed25519 검증 | 있음 |
 | `src/config.rs` | `guard.toml`의 `[approval]` 절(공개 키, 승인자 수, 유효 기간)과 `[exec]` 절(허용 목록, GitHub·Alertmanager·승격·IP 차단 핸들러) | 있음 |
@@ -88,6 +89,21 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 - `bot-record`: 실행 결과를 `schema/bot-record.yaml` 필수 속성을 갖춘 JSON으로 만든다(「실행 결과 공통 기록」). `reconcile` 기대 목록에는 `min_runs: 0`으로 등록한다(`bot-loop/bot-record#34`)
 - `deploy-check`, `ops-board`, `work-bot`: 실행기의 동작(promote, 이슈 생성, PR 열기, IP 차단)을 쓴다
 - `ui-qa`, `work-bot`: 샌드박스 런처와 도구 프록시를 쓴다
+
+## 설정 오류 찾기
+
+정책 파일, `guard.toml`, 프록시 설정을 해석하지 못하면 파일 종류, 줄 번호, 오류 종류만 표준 오류에 적는다. 토큰을 잘못된 자리에 적었을 때 로그에 남기 때문에 모르는 키의 이름과 틀린 값은 적지 않는다.
+
+```text
+bot-guard: refused: policy_malformed: 정책 파일 8행: 값의 타입이 다릅니다
+```
+
+- 적힌 줄을 파일에서 열어 키의 철자와 값의 타입을 이 문서의 예시와 견줌. `sed -n '8p' <파일>`은 토큰이 든 줄이면 화면에 토큰을 보임
+- `필수 키가 없습니다(<키>)`의 줄은 키가 빠진 표의 머리 줄. 최상위 키가 빠졌으면 1행
+- 프록시 설정의 `[tools.args.<이름>]` 안에서 틀린 키나 값은 그 표의 머리 줄로 나올 수 있음
+- 해석한 뒤의 값 검사는 줄 번호 대신 `exec.allow 2번째`처럼 자리를 적음. 1번째부터 세고 `[[approval.keys]]` 같은 배열은 파일에 적은 순서
+- `이름순`이 붙은 자리(`exec.lists`, `exec.windows`, `upstreams`)는 이름을 바이트 순서로 정렬해서 셈
+- 토큰을 잘못 적었던 파일이면 고친 뒤 그 토큰을 폐기하고 새로 발급함
 
 ## 샌드박스 런처
 
@@ -458,7 +474,7 @@ public_key = "<base64url 무패딩 32바이트>"
 ```
 
 - 키 여러 개 허용(교체 기간). 키를 지우면 폐기
-- 같은 `id` 두 번, 32바이트 아님, 약한 공개 키, 모르는 필드, 키 없음, `min_approvers` 0, `max_ttl_secs` 0은 설정 오류
+- 같은 `id` 두 번, 32바이트 아님, 약한 공개 키, 모르는 필드, 키 없음, `min_approvers` 0, `max_ttl_secs` 0은 설정 오류. 오류에는 `id`와 공개 키 대신 `approval.keys`에서의 순서를 적음
 
 ## 허용 목록
 

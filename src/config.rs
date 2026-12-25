@@ -9,6 +9,7 @@ use serde::Deserialize;
 use crate::actions::{ActionTypes, Cidr};
 use crate::approval::{ActionDefs, decode_key_bytes, has_control};
 use crate::exec::handlers::github::{is_branch, is_login, is_path, is_repo};
+use crate::parse_error::{self, nth};
 use crate::proxy::config::is_base_url;
 
 #[derive(Debug)]
@@ -210,11 +211,11 @@ impl PromoteConfig {
             return Err(ConfigError::BadValue { field });
         }
         let mut seen = BTreeSet::new();
-        for file in &self.files {
+        for (i, file) in self.files.iter().enumerate() {
             file.check()?;
             if !seen.insert((&file.service, &file.env)) {
                 return Err(ConfigError::BadExec {
-                    entry: format!("promote {} {}", file.service, file.env),
+                    entry: nth("exec.promote.files", i),
                     reason: "duplicate",
                 });
             }
@@ -277,7 +278,7 @@ impl RawBlockIp {
                 .iter()
                 .any(|p| p.name == g.name || p.file == g.file)
             {
-                return Err(bad(format!("block_ip {}", g.name), "duplicate"));
+                return Err(bad(nth("exec.block_ip.gateways", i), "duplicate"));
             }
         }
         let never_block = lists
@@ -308,13 +309,6 @@ pub struct AllowEntry {
     pub approvals: usize,
 }
 
-impl AllowEntry {
-    /// 오류에 적는 이름.
-    pub(crate) fn label(&self) -> String {
-        format!("{}@{}", self.action, self.version)
-    }
-}
-
 /// 정의의 `config.<이름>`이 가리키는 값. 이름이 없는 것과 값이 빈 것은 다르다.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Lists {
@@ -329,21 +323,40 @@ pub struct Window {
     pub end: i64,
 }
 
+/// 토큰을 잘못된 자리에 적었을 수 있어 입력에 있던 키와 값을 담지 않는다.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConfigError {
+    /// 줄 번호와 오류 종류.
     Parse(String),
-    DuplicateKeyId(String),
-    BadKey { id: String, reason: &'static str },
-    BadValue { field: &'static str },
-    BadExec { entry: String, reason: &'static str },
+    /// `approval.keys`에서 뒤에 나온 항목의 순서(0부터).
+    DuplicateKeyId(usize),
+    BadKey {
+        /// `approval.keys`에서의 순서(0부터).
+        index: usize,
+        reason: &'static str,
+    },
+    BadValue {
+        field: &'static str,
+    },
+    /// `entry`는 설정에서의 자리나 고정한 정의의 이름.
+    BadExec {
+        entry: String,
+        reason: &'static str,
+    },
 }
 
 impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Parse(why) => write!(f, "설정을 해석하지 못했습니다: {why}"),
-            Self::DuplicateKeyId(id) => write!(f, "같은 키 id가 두 번 있습니다({id})"),
-            Self::BadKey { id, reason } => write!(f, "공개 키가 올바르지 않습니다({id}: {reason})"),
+            Self::DuplicateKeyId(index) => {
+                let at = nth("approval.keys", *index);
+                write!(f, "같은 키 id가 두 번 있습니다({at})")
+            }
+            Self::BadKey { index, reason } => {
+                let at = nth("approval.keys", *index);
+                write!(f, "공개 키가 올바르지 않습니다({at}: {reason})")
+            }
             Self::BadValue { field } => write!(f, "설정 값이 올바르지 않습니다({field})"),
             Self::BadExec { entry, reason } => {
                 write!(f, "실행기 설정이 올바르지 않습니다({entry}: {reason})")
@@ -390,27 +403,16 @@ impl TryFrom<RawApprovalConfig> for ApprovalConfig {
             });
         }
         let mut ring = BTreeMap::new();
-        for k in raw.keys {
-            let bytes = decode_key_bytes(&k.public_key).ok_or_else(|| ConfigError::BadKey {
-                id: k.id.clone(),
-                reason: "base64",
-            })?;
-            let bytes: [u8; 32] = bytes.try_into().map_err(|_| ConfigError::BadKey {
-                id: k.id.clone(),
-                reason: "length",
-            })?;
-            let key = VerifyingKey::from_bytes(&bytes).map_err(|_| ConfigError::BadKey {
-                id: k.id.clone(),
-                reason: "not_a_point",
-            })?;
+        for (index, k) in raw.keys.into_iter().enumerate() {
+            let bad = |reason| ConfigError::BadKey { index, reason };
+            let bytes = decode_key_bytes(&k.public_key).ok_or_else(|| bad("base64"))?;
+            let bytes: [u8; 32] = bytes.try_into().map_err(|_| bad("length"))?;
+            let key = VerifyingKey::from_bytes(&bytes).map_err(|_| bad("not_a_point"))?;
             if key.is_weak() {
-                return Err(ConfigError::BadKey {
-                    id: k.id,
-                    reason: "weak",
-                });
+                return Err(bad("weak"));
             }
-            if ring.insert(k.id.clone(), key).is_some() {
-                return Err(ConfigError::DuplicateKeyId(k.id));
+            if ring.insert(k.id, key).is_some() {
+                return Err(ConfigError::DuplicateKeyId(index));
             }
         }
         if ring.is_empty() {
@@ -485,14 +487,14 @@ impl TryFrom<RawExec> for ExecConfig {
                 .iter()
                 .any(|p| p.action == e.action && p.version == e.version)
             {
-                return Err(bad(e.label(), "duplicate"));
+                return Err(bad(nth("exec.allow", i), "duplicate"));
             }
             let stars_ok = e
                 .targets
                 .iter()
                 .all(|t| !t.strip_suffix('*').unwrap_or(t).contains('*'));
             if !(1..=64).contains(&e.targets.len()) || !lengths_ok(&e.targets) || !stars_ok {
-                return Err(bad(e.label(), "targets"));
+                return Err(bad(nth("exec.allow", i), "targets"));
             }
             if e.approvals > 16 {
                 return Err(ConfigError::BadValue {
@@ -500,16 +502,17 @@ impl TryFrom<RawExec> for ExecConfig {
                 });
             }
         }
-        for (name, items) in &raw.lists {
+        // 이름도 입력이라 자리만 적는다. 해석한 표에는 파일에 적은 순서가 남지 않아 이름순으로 센다
+        for (i, items) in raw.lists.values().enumerate() {
             let unique = items.iter().collect::<BTreeSet<_>>().len() == items.len();
             if items.len() > 1024 || !lengths_ok(items) || !unique {
-                return Err(bad(name.clone(), "list_value"));
+                return Err(bad(nth("exec.lists 이름순", i), "list_value"));
             }
         }
         let mut windows = BTreeMap::new();
-        for (name, items) in raw.windows {
+        for (i, (name, items)) in raw.windows.into_iter().enumerate() {
             let read = items.iter().map(RawWindow::read).collect::<Option<_>>();
-            let read = read.ok_or_else(|| bad(name.clone(), "window"))?;
+            let read = read.ok_or_else(|| bad(nth("exec.windows 이름순", i), "window"))?;
             windows.insert(name, read);
         }
         if let Some(github) = &raw.github {
@@ -526,7 +529,7 @@ impl TryFrom<RawExec> for ExecConfig {
                 .iter()
                 .any(|p| p.repo == e.repo && p.base == e.base)
             {
-                return Err(bad(format!("open_pr {} {}", e.repo, e.base), "duplicate"));
+                return Err(bad(nth("exec.open_pr", i), "duplicate"));
             }
         }
         if let Some(alertmanager) = &raw.alertmanager {
@@ -571,7 +574,8 @@ impl GuardConfig {
             approval: RawApprovalConfig,
             exec: Option<RawExec>,
         }
-        let raw: RawGuard = toml::from_str(s).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        let raw: RawGuard = toml::from_str(s)
+            .map_err(|e| ConfigError::Parse(parse_error::describe("guard.toml", s, &e)))?;
         let mut approval: ApprovalConfig = raw.approval.try_into()?;
         approval.actions = pinned_card_defs()?;
         Ok(GuardConfig {
@@ -615,7 +619,7 @@ mod tests {
     #[test]
     fn 같은_id_두_번() {
         let r = GuardConfig::from_toml_str(&toml_with(HEAD, &[("a", PK1), ("a", PK2)]));
-        assert_eq!(r.unwrap_err(), ConfigError::DuplicateKeyId("a".into()));
+        assert_eq!(r.unwrap_err(), ConfigError::DuplicateKeyId(1));
     }
 
     #[test]
@@ -624,7 +628,7 @@ mod tests {
         assert_eq!(
             r.unwrap_err(),
             ConfigError::BadKey {
-                id: "a".into(),
+                index: 0,
                 reason: "length"
             }
         );
@@ -638,7 +642,7 @@ mod tests {
         assert_eq!(
             r.unwrap_err(),
             ConfigError::BadKey {
-                id: "a".into(),
+                index: 0,
                 reason: "weak"
             }
         );
@@ -650,7 +654,7 @@ mod tests {
         assert_eq!(
             r.unwrap_err(),
             ConfigError::BadKey {
-                id: "a".into(),
+                index: 0,
                 reason: "base64"
             }
         );
@@ -750,7 +754,7 @@ mod tests {
             &long(1025),
         ] {
             let err = exec(&allow("v", targets, 1)).unwrap_err();
-            assert_eq!(err, bad("create_issue@v", "targets"), "{targets}");
+            assert_eq!(err, bad("exec.allow 1번째", "targets"), "{targets}");
         }
         assert_eq!(
             exec(&allow("v", "[\"a\"]", 17)).unwrap_err(),
@@ -761,7 +765,7 @@ mod tests {
         let twice = allow("v", "[\"a\"]", 1) + &allow("v", "[\"b\"]", 2);
         assert_eq!(
             exec(&twice).unwrap_err(),
-            bad("create_issue@v", "duplicate")
+            bad("exec.allow 2번째", "duplicate")
         );
         let versions = |n: usize| -> String {
             (0..n)
@@ -775,6 +779,90 @@ mod tests {
                 field: "exec.allow"
             }
         );
+    }
+
+    const TOKEN: &str = "ghs_FAKEVALUE0123";
+
+    #[test]
+    fn parse_error_has_line_and_no_input() {
+        let good = toml_with(HEAD, &[("a", PK1)]) + "[exec]\n";
+        for (from, to, kind) in [
+            ("[exec]\n", "[exec]\nTOKEN = 1\n", "모르는 키입니다"),
+            ("[exec]\n", "[exec]\ntoken = \"TOKEN\"\n", "모르는 키입니다"),
+            (
+                "min_approvers = 1",
+                "min_approvers = \"TOKEN\"",
+                "값의 타입이 다릅니다",
+            ),
+            (
+                "[exec]\n",
+                "[exec]\nallow = \"TOKEN\"\n",
+                "값의 타입이 다릅니다",
+            ),
+            (
+                "[exec]\n",
+                "[exec.alertmanager]\nbase_url = \"\"\nauth = \"TOKEN\"\n",
+                "허용하지 않는 값입니다",
+            ),
+            (
+                "[exec]\n",
+                "[exec]\ntoken = \"TOKEN\n",
+                "문법이나 값이 올바르지 않습니다",
+            ),
+            (
+                "[exec]\n",
+                "[exec]\ntoken = TOKEN\n",
+                "문법이나 값이 올바르지 않습니다",
+            ),
+        ] {
+            assert!(good.contains(from), "{from}");
+            let source = good.replacen(from, &to.replace("TOKEN", TOKEN), 1);
+            let line = 1 + source.lines().position(|l| l.contains(TOKEN)).unwrap();
+            let err = GuardConfig::from_toml_str(&source).unwrap_err();
+            let want = ConfigError::Parse(format!("guard.toml {line}행: {kind}"));
+            assert_eq!(err, want, "{to}");
+        }
+    }
+
+    #[test]
+    fn value_error_has_position_and_no_input() {
+        let key = |id: &str, pk: &str| toml_with(HEAD, &[("a", PK1), (id, pk)]);
+        let twice = |entry: String| format!("{}{entry}{entry}", key("b", PK2));
+        for (source, want) in [
+            (key(TOKEN, "!!"), "approval.keys 2번째"),
+            (key("b", TOKEN), "approval.keys 2번째"),
+            (key(TOKEN, PK31), "approval.keys 2번째"),
+            (
+                key(TOKEN, PK2)
+                    + &format!("[[approval.keys]]\nid = \"{TOKEN}\"\npublic_key = \"{PK2}\"\n"),
+                "approval.keys 3번째",
+            ),
+            (twice(allow(TOKEN, "[\"a\"]", 1)), "exec.allow 2번째"),
+            (twice(allow(TOKEN, "[]", 1)), "exec.allow 1번째"),
+            (
+                key("b", PK2) + &format!("[exec.lists]\na = []\n{TOKEN} = [\"\"]\n"),
+                "exec.lists 이름순 2번째",
+            ),
+            (
+                key("b", PK2)
+                    + &format!(
+                        "[exec.windows]\na = []\n[[exec.windows.{TOKEN}]]\nstart = 2027-01-01\nend = 2027-01-01\n"
+                    ),
+                "exec.windows 이름순 2번째",
+            ),
+            (
+                twice(format!(
+                    "[[exec.open_pr]]\nrepo = \"a/{TOKEN}\"\nbase = \"{TOKEN}\"\npaths = [\"a\"]\n"
+                )),
+                "exec.open_pr 2번째",
+            ),
+        ] {
+            let err = GuardConfig::from_toml_str(&source).unwrap_err();
+            // `Debug`도 같은 값을 보인다
+            let text = format!("{err} {err:?}");
+            assert!(err.to_string().contains(want), "{text}");
+            assert!(!text.contains(TOKEN), "{text}");
+        }
     }
 
     #[test]
@@ -809,7 +897,10 @@ mod tests {
         ] {
             match exec(&format!("[exec.lists]\nx = {list}")) {
                 Ok(cfg) => assert!(ok && cfg.lists.strings.contains_key("x"), "{list}"),
-                Err(e) => assert!(!ok && e == bad("x", "list_value"), "{list}: {e:?}"),
+                Err(e) => assert!(
+                    !ok && e == bad("exec.lists 이름순 1번째", "list_value"),
+                    "{list}: {e:?}"
+                ),
             }
         }
     }
@@ -840,7 +931,7 @@ mod tests {
         ] {
             assert_eq!(
                 window(start, end).unwrap_err(),
-                bad("w", "window"),
+                bad("exec.windows 이름순 1번째", "window"),
                 "{start}"
             );
         }
@@ -961,7 +1052,7 @@ mod tests {
         );
         assert_eq!(
             exec(&(good.clone() + &good)).unwrap_err(),
-            bad("open_pr example-org/a main", "duplicate")
+            bad("exec.open_pr 2번째", "duplicate")
         );
         let many = vec!["docs/"; 65];
         for (repo, base, paths, field) in [
@@ -1031,7 +1122,7 @@ mod tests {
         assert_eq!(cfg.files[0].line_prefix, "    digest: sha256:");
         assert_eq!(
             files(&(one.clone() + &staging + &one)).unwrap_err(),
-            bad("promote service:checkout prod", "duplicate")
+            bad("exec.promote.files 3번째", "duplicate")
         );
         assert!(files(&file("line_prefix", &"a".repeat(200))).is_ok());
 
@@ -1141,10 +1232,7 @@ mod tests {
             gateway("edge-3", "/var/lib/a.json"),
         ] {
             let err = block_ip(READBACK, &(two.clone() + &again), NEVER_BLOCK).unwrap_err();
-            let ConfigError::BadExec { reason, .. } = err else {
-                panic!("{err:?}")
-            };
-            assert_eq!(reason, "duplicate");
+            assert_eq!(err, bad("exec.block_ip.gateways 3번째", "duplicate"));
         }
         for (head, gateways) in [
             ("readback_attempts = 3", one.as_str()),

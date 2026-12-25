@@ -18,7 +18,7 @@ use super::{
 };
 use crate::actions::ActionTypes;
 use crate::approval::{self, MAX_ATTACHMENT_BYTES, MAX_ENVELOPE_BYTES};
-use crate::config::{ApprovalConfig, ConfigError, ExecConfig, GuardConfig};
+use crate::config::{ApprovalConfig, ExecConfig, GuardConfig};
 use crate::sandbox;
 use crate::token::Token;
 
@@ -278,7 +278,7 @@ fn read_config(config: &Path) -> Result<GuardConfig, sandbox::Refusal> {
         return Err(malformed(format!("{MAX_CONFIG_BYTES}바이트를 넘습니다")));
     }
     let text = std::str::from_utf8(&bytes).map_err(|_| malformed("UTF-8이 아닙니다".into()))?;
-    GuardConfig::from_toml_str(text).map_err(|e| malformed(describe(&e)))
+    GuardConfig::from_toml_str(text).map_err(|e| malformed(e.to_string()))
 }
 
 impl Startup {
@@ -292,7 +292,7 @@ impl Startup {
         let allowlist = ActionTypes::pinned()
             .map_err(|e| malformed(e.to_string()))
             .and_then(|types| {
-                Allowlist::new(types, &exec, handlers, clock).map_err(|e| malformed(describe(&e)))
+                Allowlist::new(types, &exec, handlers, clock).map_err(|e| malformed(e.to_string()))
             })?;
         let tokens =
             Tokens::read(&exec).map_err(|why| sandbox::Refusal::new("token_unavailable", why))?;
@@ -301,20 +301,6 @@ impl Startup {
             allowlist,
             tokens,
         })
-    }
-}
-
-/// `toml`의 오류는 원문 줄을 함께 찍으므로 위치와 메시지만 옮긴다.
-fn describe(error: &ConfigError) -> String {
-    match error {
-        ConfigError::Parse(why) => {
-            let mut lines = why.lines();
-            let first = lines.next().unwrap_or_default();
-            lines
-                .next_back()
-                .map_or(first.to_owned(), |message| format!("{first}: {message}"))
-        }
-        other => other.to_string(),
     }
 }
 
@@ -563,16 +549,5 @@ mod tests {
             let input = io::repeat(b'x').take(given);
             assert_eq!(read_up_to(input, 10).unwrap().len(), want);
         }
-    }
-
-    #[test]
-    fn config_error_omits_source_line() {
-        let source = "[approval]\nmin_approvers = 1\ntoken = \"ghs_FAKEFAKEFAKEFAKE\"\n";
-        let error = GuardConfig::from_toml_str(source).unwrap_err();
-        assert!(error.to_string().contains("ghs_FAKE"));
-        let text = describe(&error);
-        assert!(!text.contains("ghs_FAKE"), "{text}");
-        assert!(text.contains("line 3"), "{text}");
-        assert!(text.contains("unknown field `token`"), "{text}");
     }
 }

@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::Deserialize;
 
 use super::{Refusal, srt};
+use crate::parse_error::{self, nth};
 
 pub const MAX_POLICY_BYTES: usize = 65536;
 
@@ -212,16 +213,11 @@ pub(super) fn read_file(path: &Path) -> Result<Vec<u8>, Refusal> {
     Ok(bytes)
 }
 
-/// `toml`의 `Display`는 원문 줄을 함께 찍으므로 줄 번호와 메시지만 옮긴다.
 fn malformed(source: &str, error: &toml::de::Error) -> Refusal {
-    let line = error.span().map_or(0, |span| {
-        source.as_bytes()[..span.start.min(source.len())]
-            .iter()
-            .filter(|&&b| b == b'\n')
-            .count()
-            + 1
-    });
-    Refusal::new("policy_malformed", format!("{line}행: {}", error.message()))
+    Refusal::new(
+        "policy_malformed",
+        parse_error::describe("정책 파일", source, error),
+    )
 }
 
 impl Policy {
@@ -387,13 +383,16 @@ impl Policy {
         let env = self
             .pass
             .into_iter()
-            .map(|name| match (host.env)(&name).map(OsString::into_string) {
-                Some(Ok(value)) => Ok((name, value)),
-                _ => Err(Refusal::new(
-                    "env_missing",
-                    format!("{name}이 없거나 UTF-8이 아닙니다"),
-                )),
-            })
+            .enumerate()
+            .map(
+                |(i, name)| match (host.env)(&name).map(OsString::into_string) {
+                    Some(Ok(value)) => Ok((name, value)),
+                    _ => Err(Refusal::new(
+                        "env_missing",
+                        format!("{} 변수가 없거나 UTF-8이 아닙니다", nth("env.pass", i)),
+                    )),
+                },
+            )
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(Resolved {
@@ -512,6 +511,7 @@ fn canonical_all(paths: &[String]) -> Result<Vec<PathBuf>, Refusal> {
     paths.iter().map(|p| canonical(p)).collect()
 }
 
+/// 토큰을 잘못 적은 자리일 수 있어 값 대신 자리를 적는다. 아래 값 규칙도 같다.
 fn check_path(field: &str, path: &str) -> Result<(), Refusal> {
     let ok = !path.contains(char::is_control)
         && path
@@ -522,26 +522,27 @@ fn check_path(field: &str, path: &str) -> Result<(), Refusal> {
     } else {
         Err(Refusal::new(
             "policy_path",
-            format!("{field}의 경로가 올바르지 않습니다: {path}"),
+            format!("{field}의 경로가 올바르지 않습니다"),
         ))
     }
 }
 
 fn check_paths(field: &str, paths: &[String]) -> Result<(), Refusal> {
     let mut seen = BTreeSet::new();
-    for path in paths {
-        check_path(field, path)?;
+    for (i, path) in paths.iter().enumerate() {
+        let at = nth(field, i);
+        check_path(&at, path)?;
         // PATH는 `:`로 잇는다. 한 항목에 `:`가 있으면 검사하지 않은 디렉터리가 더해진다
         if field == "env.path" && path.contains(':') {
             return Err(Refusal::new(
                 "policy_path",
-                format!("env.path에 `:`가 있습니다: {path}"),
+                format!("{at}에 `:`가 있습니다"),
             ));
         }
         if !seen.insert(path) {
             return Err(Refusal::new(
                 "policy_path",
-                format!("{field}에 같은 경로가 두 번 있습니다: {path}"),
+                format!("{at}와 같은 경로가 앞에 있습니다"),
             ));
         }
     }
@@ -583,13 +584,14 @@ fn parse_domain(entry: &str) -> Option<(String, u16)> {
 
 fn parse_domains(entries: &[String]) -> Result<Vec<(String, u16)>, Refusal> {
     let mut out = Vec::new();
-    for entry in entries {
+    for (i, entry) in entries.iter().enumerate() {
+        let at = nth("network.domains", i);
         let domain = parse_domain(entry)
             .filter(|d| !out.contains(d))
             .ok_or_else(|| {
                 Refusal::new(
                     "policy_domain",
-                    format!("network.domains의 값이 올바르지 않거나 겹칩니다: {entry}"),
+                    format!("{at}의 값이 올바르지 않거나 겹칩니다"),
                 )
             })?;
         let proxy_only = PROXY_ONLY_DOMAINS.iter().any(|d| {
@@ -601,7 +603,7 @@ fn parse_domains(entries: &[String]) -> Result<Vec<(String, u16)>, Refusal> {
         if proxy_only {
             return Err(Refusal::new(
                 "policy_domain",
-                format!("{entry}은 직접 접속할 수 없습니다. GitHub 조회는 도구 프록시를 거칩니다"),
+                format!("{at}는 직접 접속할 수 없습니다. GitHub 조회는 도구 프록시를 거칩니다"),
             ));
         }
         out.push(domain);
@@ -632,11 +634,11 @@ fn env_name_allowed(name: &str) -> bool {
 
 fn check_env_names(names: &[String]) -> Result<(), Refusal> {
     let mut seen = BTreeSet::new();
-    for name in names {
+    for (i, name) in names.iter().enumerate() {
         if !env_name_allowed(name) || !seen.insert(name) {
             return Err(Refusal::new(
                 "policy_env",
-                format!("env.pass에 쓸 수 없거나 겹치는 이름입니다: {name}"),
+                format!("{}는 쓸 수 없거나 겹치는 이름입니다", nth("env.pass", i)),
             ));
         }
     }
@@ -677,7 +679,11 @@ mod tests {
             assert_ne!(source, EXAMPLE);
             let refusal = Policy::parse(source.as_bytes()).unwrap_err();
             assert_eq!(refusal.code, "policy_malformed", "{source}");
-            assert!(refusal.detail.contains("extra"), "{}", refusal.detail);
+            assert!(
+                refusal.detail.ends_with("행: 모르는 키입니다"),
+                "{}",
+                refusal.detail
+            );
         }
     }
 
@@ -752,18 +758,91 @@ mod tests {
         assert_eq!(code(&version), "policy_version");
     }
 
+    const TOKEN: &str = "ghs_FAKEVALUE0123";
+
     #[test]
-    fn error_does_not_echo_source() {
-        for source in [
-            "API_TOKEN=hunter2\n",
-            "API_TOKEN = \"hunter2\n",
-            "version = 1\nsecret = \"hunter2\"\n",
+    fn parse_error_has_line_and_no_input() {
+        for (from, to, kind) in [
+            ("[env]\n", "[env]\nTOKEN = 1\n", "모르는 키입니다"),
+            ("[env]\n", "[env]\ntoken = \"TOKEN\"\n", "모르는 키입니다"),
+            (
+                "version = 1\n",
+                "version = \"TOKEN\"\n",
+                "값의 타입이 다릅니다",
+            ),
+            (
+                "kind = \"srt\"",
+                "kind = \"TOKEN\"",
+                "허용하지 않는 값입니다",
+            ),
+            (
+                "[env]\n",
+                "[env]\nAPI_TOKEN=TOKEN\n",
+                "문법이나 값이 올바르지 않습니다",
+            ),
+            (
+                "[env]\n",
+                "[env]\nAPI_TOKEN = \"TOKEN\n",
+                "문법이나 값이 올바르지 않습니다",
+            ),
         ] {
-            let text = Policy::parse(source.as_bytes()).unwrap_err().to_string();
-            assert!(!text.contains("hunter2"), "{text}");
-            assert!(!text.contains('\n'), "{text}");
-            assert!(text.contains("행: "), "{text}");
+            assert!(EXAMPLE.contains(from), "{from}");
+            let source = EXAMPLE.replacen(from, &to.replace("TOKEN", TOKEN), 1);
+            let line = 1 + source.lines().position(|l| l.contains(TOKEN)).unwrap();
+            let refusal = Policy::parse(source.as_bytes()).unwrap_err();
+            assert_eq!(refusal.code, "policy_malformed");
+            assert_eq!(
+                refusal.detail,
+                format!("정책 파일 {line}행: {kind}"),
+                "{to}"
+            );
         }
+        // 목록 자리에 문자열
+        let source = EXAMPLE.replacen("pass = ", &format!("pass = \"{TOKEN}\" #"), 1);
+        let line = 1 + source.lines().position(|l| l.contains(TOKEN)).unwrap();
+        let refusal = Policy::parse(source.as_bytes()).unwrap_err();
+        assert_eq!(
+            refusal.detail,
+            format!("정책 파일 {line}행: 값의 타입이 다릅니다")
+        );
+    }
+
+    #[test]
+    fn value_error_has_position_and_no_input() {
+        let list = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let path = format!("/{TOKEN}");
+        let colon = format!("/{TOKEN}:/b");
+        let host = format!("{}.github.com", TOKEN.to_lowercase().replace('_', "-"));
+        for (result, want) in [
+            (
+                check_paths("filesystem.read", &list(&["/a", TOKEN])),
+                "filesystem.read 2번째",
+            ),
+            (
+                check_paths("filesystem.read", &list(&[&path, &path])),
+                "filesystem.read 2번째",
+            ),
+            (check_paths("env.path", &list(&[&colon])), "env.path 1번째"),
+            (
+                parse_domains(&list(&["a.example.com", TOKEN])).map(drop),
+                "network.domains 2번째",
+            ),
+            (
+                parse_domains(&list(&[&host])).map(drop),
+                "network.domains 1번째",
+            ),
+            (
+                check_env_names(&list(&["LANG", TOKEN, TOKEN])),
+                "env.pass 3번째",
+            ),
+        ] {
+            let text = result.unwrap_err().to_string();
+            assert!(text.contains(want), "{text}");
+            assert!(!text.to_lowercase().contains("ghs"), "{text}");
+        }
+        let source = EXAMPLE.replacen("node = \"", &format!("node = \"{TOKEN}"), 1);
+        let text = Policy::parse(source.as_bytes()).unwrap_err().to_string();
+        assert_eq!(text, "policy_path: backend.node의 경로가 올바르지 않습니다");
     }
 
     #[test]
@@ -1349,6 +1428,16 @@ mod tests {
         let policy = f.policy(&["ro"], &[], &["/usr/bin"]);
         let result = f.resolve_with(policy, "ro", Some("home"), None);
         assert_eq!(refused(result), "env_missing");
+        // 토큰은 변수 이름 규칙을 통과한다
+        let mut policy = f.policy(&["ro"], &[], &["/usr/bin"]);
+        policy.pass = vec![TOKEN.into()];
+        let refusal = f
+            .resolve_with(policy, "ro", Some("home"), None)
+            .unwrap_err();
+        assert_eq!(
+            refusal.to_string(),
+            "env_missing: env.pass 1번째 변수가 없거나 UTF-8이 아닙니다"
+        );
         let policy = f.policy(&["ro"], &[], &["/usr/bin"]);
         let result = policy.resolve(&Host {
             policy_file: &f.root.join("conf/policy.toml"),
