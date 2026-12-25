@@ -7,6 +7,7 @@ use super::handlers::{Handler, Resolver};
 use crate::actions::{ActionType, ActionTypes, BindSha, ExecutedBy, Rule, params};
 use crate::approval::{Approval, POLICY_PREFIX, ParamValue};
 use crate::config::{AllowEntry, ConfigError, ExecConfig, Lists};
+use crate::parse_error::nth;
 
 pub struct Allowlist {
     types: ActionTypes,
@@ -32,33 +33,35 @@ impl Allowlist {
     ) -> Result<Allowlist, ConfigError> {
         let handlers: BTreeMap<_, _> = handlers.into_iter().collect();
         let mut entries = Vec::with_capacity(cfg.allow.len());
-        for allow in &cfg.allow {
+        for (i, allow) in cfg.allow.iter().enumerate() {
+            // 액션과 버전도 입력이라 자리만 적는다. 파라미터와 규칙 이름은 고정한 정의에서 온다
+            let at = nth("exec.allow", i);
             let bad = |entry, reason| Err(ConfigError::BadExec { entry, reason });
             let Some(def) = types.get(&allow.action, &allow.version) else {
-                return bad(allow.label(), "unknown_action_version");
+                return bad(at, "unknown_action_version");
             };
             if def.executor != ExecutedBy::Guard {
-                return bad(allow.label(), "not_guard_executor");
+                return bad(at, "not_guard_executor");
             }
             if allow.approvals < def.approvals {
-                return bad(allow.label(), "approvals_below_definition");
+                return bad(at, "approvals_below_definition");
             }
             for spec in &def.params {
                 if let Some(list) = spec.kind.list()
                     && !cfg.lists.strings.contains_key(list.name())
                 {
-                    return bad(format!("{} {}", allow.label(), spec.name), "list_missing");
+                    return bad(format!("{at} {}", spec.name), "list_missing");
                 }
             }
             let mut rules = Vec::with_capacity(def.execute_checks.len());
             for check in &def.execute_checks {
                 match Rule::compile(check, &cfg.lists) {
                     Ok(rule) => rules.push((check.id.clone(), rule)),
-                    Err(reason) => return bad(format!("{} {}", allow.label(), check.id), reason),
+                    Err(reason) => return bad(format!("{at} {}", check.id), reason),
                 }
             }
             if !handlers.contains_key(def.handler.as_str()) {
-                return bad(allow.label(), "handler_missing");
+                return bad(at, "handler_missing");
             }
             entries.push(Entry {
                 allow: allow.clone(),
@@ -322,10 +325,25 @@ deploy_freeze = []
             let types = ActionTypes::parse(&defs.to_string()).unwrap();
             let err = build_with(types, &exec).err().unwrap();
             let want = ConfigError::BadExec {
-                entry: format!("create_issue@{CREATE_ISSUE} container_allowed"),
+                entry: "exec.allow 1번째 container_allowed".into(),
                 reason: "unknown_rule",
             };
             assert_eq!(err, want, "{rule}");
+        }
+    }
+
+    #[test]
+    fn config_error_omits_action_and_version() {
+        const TOKEN: &str = "ghs_FAKEVALUE0123";
+        let good = allow("create_issue", CREATE_ISSUE, &["*"], 1);
+        for (action, version) in [(TOKEN, CREATE_ISSUE), ("create_issue", TOKEN)] {
+            let exec = good.clone() + &allow(action, version, &["*"], 1) + LISTS;
+            let err = build(&exec).err().unwrap();
+            let want = ConfigError::BadExec {
+                entry: "exec.allow 2번째".into(),
+                reason: "unknown_action_version",
+            };
+            assert_eq!(err, want);
         }
     }
 

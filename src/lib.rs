@@ -8,6 +8,7 @@ pub mod approval;
 pub mod config;
 pub mod exec;
 pub mod mcp;
+mod parse_error;
 pub mod proxy;
 pub mod sandbox;
 mod token;
