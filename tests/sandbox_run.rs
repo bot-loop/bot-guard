@@ -1,5 +1,6 @@
 //! `bot-guard run` 바이너리 테스트. 가짜 srt를 쓰므로 격리 자체는 `scripts/sandbox-launcher.sh`가 확인한다.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -57,6 +58,23 @@ impl Sandbox {
 
     fn write_policy(&self, policy: &str) {
         std::fs::write(self.path("policy.toml"), policy).unwrap();
+    }
+
+    /// `make`가 만든 프로그램 하나만 정책의 `PATH`에 `bash`로 둔다.
+    fn use_bash(&self, make: impl FnOnce(&Path)) {
+        let bin = self.path("bin");
+        std::fs::create_dir(&bin).unwrap();
+        make(&bin.join("bash"));
+        let bin = bin.to_str().unwrap();
+        self.write_policy(
+            &self
+                .policy()
+                .replace("read = []", &format!("read = [\"{bin}\"]"))
+                .replace(
+                    r#"path = ["/usr/bin", "/bin"]"#,
+                    &format!("path = [\"{bin}\"]"),
+                ),
+        );
     }
 
     fn launcher(&self, program: &str) -> Command {
@@ -390,6 +408,31 @@ fn signal_during_probe_never_starts_command() {
     assert!(!run_dir(&s).exists());
 }
 
+/// 문구의 초는 `run_probe`가 받은 상한에서 나온다. 30초를 실제로 기다린다.
+fn assert_probe_timeout(s: &Sandbox, calls: usize) {
+    let output = s.run(&["true"]);
+    s.assert_refused(&output, "backend_probe", calls);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("사전 확인이 30초를 넘었습니다"), "{stderr}");
+}
+
+#[test]
+fn stuck_backend_probe_is_refused_after_30_seconds() {
+    let s = Sandbox::new("probe-timeout");
+    std::fs::write(s.path("pkg/stuck"), "").unwrap();
+    assert_probe_timeout(&s, 1);
+}
+
+#[test]
+fn stuck_control_probe_is_refused_after_30_seconds() {
+    let s = Sandbox::new("control-timeout");
+    s.use_bash(|bash| {
+        std::fs::write(bash, "#!/bin/sh\nexec /bin/sleep 60\n").unwrap();
+        std::fs::set_permissions(bash, std::fs::Permissions::from_mode(0o755)).unwrap();
+    });
+    assert_probe_timeout(&s, 0);
+}
+
 #[test]
 fn policy_covering_run_dir_is_refused() {
     let s = Sandbox::new("run-dir-overlap");
@@ -460,18 +503,7 @@ fn usage_errors() {
 fn network_probe_needs_a_control() {
     let s = Sandbox::new("no-control");
     // `/dev/tcp`를 못 쓰는 bash 대신 아무것도 하지 않고 성공하는 프로그램을 둔다
-    std::fs::create_dir(s.path("bin")).unwrap();
-    std::os::unix::fs::symlink("/usr/bin/true", s.path("bin/bash")).unwrap();
-    let bin = s.path("bin");
-    let bin = bin.to_str().unwrap();
-    s.write_policy(
-        &s.policy()
-            .replace("read = []", &format!("read = [\"{bin}\"]"))
-            .replace(
-                r#"path = ["/usr/bin", "/bin"]"#,
-                &format!("path = [\"{bin}\"]"),
-            ),
-    );
+    s.use_bash(|bash| std::os::unix::fs::symlink("/usr/bin/true", bash).unwrap());
     s.assert_refused(&s.run(&["true"]), "backend_probe", 0);
 }
 

@@ -7,7 +7,7 @@ printf 'call\n' >> "$pkg/calls"
 case $5 in
   *bot-guard-*/canary*)
     printf '%s\n' "$5" > "$pkg/probe"
-    if [ -e "$pkg/stuck" ]; then : > "$pkg/probing"; exec sleep 30; fi
+    if [ -e "$pkg/stuck" ]; then : > "$pkg/probing"; exec sleep 60; fi
     if [ -e "$pkg/unsandboxed" ]; then exec /bin/bash -c "$5"; fi
     # 시스템 호출 필터 없이 뜬 샌드박스: 셋째 부분(필터 수 확인)만 실행한다. 가짜 srt는 필터를 더하지 않는다
     if [ -e "$pkg/unfiltered" ]; then s=${5#*; }; s=${s#*; }; /bin/bash -c "${s%%; *}" || exit $?; exit 0; fi
