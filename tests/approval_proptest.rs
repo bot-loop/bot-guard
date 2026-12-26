@@ -82,7 +82,8 @@ proptest! {
         sha in prop_oneof![Just(String::new()), "[0-9a-f]{40}", "[0-9a-f]{64}"],
         approvers in proptest::collection::btree_set("[a-z]{1,20}", 1..=16),
         approved_at in 1i64..2_000_000_000,
-        ttl in 1i64..=86400,
+        // 가장 짧은 유효 기간 1초를 절반 비율로 섞는다
+        ttl in prop_oneof![Just(1i64), 1i64..=86400],
         nonce in "[0-9a-f]{32}",
         action_type_version in "[0-9a-f]{16}",
         params in proptest::collection::btree_map("[a-z][a-z0-9_]{0,63}", param_value(), 0..=32),
@@ -150,7 +151,8 @@ proptest! {
             "params": params, "attachments": attachments,
             "card_template": approval.card_template, "card_sha256": approval.card_sha256,
         }).to_string();
-        let got = verify(&common::sign(payload.as_bytes()), &cfg, approved_at + 1);
+        // `ttl`이 1이면 `approved_at + 1`은 만료 시각이므로 승인 시각으로 검증한다
+        let got = verify(&common::sign(payload.as_bytes()), &cfg, approved_at);
         prop_assert_eq!(got.map(|v| v.approval), Ok(approval));
     }
 
