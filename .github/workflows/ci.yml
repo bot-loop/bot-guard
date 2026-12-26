@@ -18,6 +18,10 @@ jobs:
         with:
           toolchain: 1.100.1
           components: rustfmt, clippy
+      # 겹침 검사 테스트가 사용자·마운트 네임스페이스에서 바인드 마운트를 만든다
+      - name: Ubuntu AppArmor의 userns 제한 해제(일회용 러너)
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --all-targets --locked

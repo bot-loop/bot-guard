@@ -15,7 +15,7 @@ use serde::Serialize;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
-use super::policy::Resolved;
+use super::policy::{Resolved, find, overlaps};
 use super::{Backend, Launch, Refusal};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -47,12 +47,8 @@ impl RunDirs {
             .and_then(|mut f| f.read_exact(&mut random))
             .map_err(io)?;
         let root = base.join(format!("bot-guard-{:016x}", u64::from_ne_bytes(random)));
-        if let Some(p) = policy
-            .read
-            .iter()
-            .chain(&policy.write)
-            .find(|p| root.starts_with(p) || p.starts_with(&root))
-        {
+        let allowed = policy.read.iter().chain(&policy.write);
+        if let Some(p) = find(allowed, |p| overlaps(&root, p))? {
             return Err(Refusal::new(
                 "path_overlap",
                 format!("{}가 실행 디렉터리와 겹칩니다", p.display()),
@@ -445,6 +441,27 @@ mod tests {
             Refusal::new("backend_probe", "사전 확인이 1초를 넘었습니다")
         );
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// Linux의 `/tmp`를 다른 표기로 만들려면 마운트가 필요하다. 비교 자체는 `policy`의 테스트가 본다.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn run_dir_in_other_spelling_is_refused() {
+        let policy = Resolved {
+            read: vec!["/System/Volumes/Data/private/tmp".into()],
+            write: Vec::new(),
+            domains: Vec::new(),
+            path: Vec::new(),
+            env: Vec::new(),
+            kind: BackendKind::Srt,
+            package_dir: PathBuf::new(),
+            node: PathBuf::new(),
+            home: PathBuf::new(),
+        };
+        let refusal = RunDirs::create(&policy)
+            .err()
+            .expect("실행 디렉터리와 겹치는 정책이 통과했습니다");
+        assert_eq!(refusal.code, "path_overlap");
     }
 
     #[test]

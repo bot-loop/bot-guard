@@ -2,7 +2,8 @@
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::io::Read;
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
@@ -327,7 +328,7 @@ impl Policy {
             .map(PathBuf::as_path)
             .collect();
         for r in &read {
-            if let Some(w) = write.iter().find(|w| r.starts_with(w)) {
+            if let Some(w) = find(&write, |w| within(r, w))? {
                 return Err(Refusal::new(
                     "path_overlap",
                     format!(
@@ -339,7 +340,7 @@ impl Policy {
             }
         }
         for w in &write {
-            if let Some(p) = protected.iter().find(|p| overlaps(w, p)) {
+            if let Some(p) = find(protected.iter().copied(), |p| overlaps(w, p))? {
                 return Err(Refusal::new(
                     "path_overlap",
                     format!("쓰기 경로 {}가 {}와 겹칩니다", w.display(), p.display()),
@@ -348,7 +349,7 @@ impl Policy {
             // 거치는 자리의 상위는 `/`까지 모두 들어 있으므로 쓰기 경로 안에 있는지만 본다
             // 쓰기 경로 자신보다 그 안의 링크가 뒤에 오므로 뒤에서부터 찾아 메시지에 링크를 적는다
             for (label, passed) in &passages {
-                if let Some(p) = passed.iter().rev().find(|p| p.starts_with(w)) {
+                if let Some(p) = find(passed.iter().rev(), |p| within(p, w))? {
                     return Err(Refusal::new(
                         "path_overlap",
                         format!(
@@ -367,7 +368,7 @@ impl Policy {
             .ok_or_else(|| Refusal::new("path_credential", "홈 디렉터리를 알 수 없습니다"))?;
         let credentials = credential_paths(home);
         for p in read.iter().chain(&write) {
-            if let Some(c) = credentials.iter().find(|c| overlaps(p, c)) {
+            if let Some(c) = find(&credentials, |c| overlaps(p, c))? {
                 return Err(Refusal::new(
                     "path_credential",
                     format!(
@@ -464,8 +465,53 @@ fn credential_paths(home: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn overlaps(a: &Path, b: &Path) -> bool {
-    a.starts_with(b) || b.starts_with(a)
+pub(super) fn overlaps(a: &Path, b: &Path) -> Result<bool, Refusal> {
+    Ok(within(a, b)? || within(b, a)?)
+}
+
+/// `path`가 `dir`이거나 그 아래인지. macOS의 `/System/Volumes/Data` 표기나 바인드 마운트는
+/// `canonicalize`해도 하나로 모이지 않으므로, 글자가 달라도 `path`와 그 상위 가운데 `dir`과
+/// 장치 번호, inode 번호가 같은 자리가 있으면 그 아래로 본다.
+fn within(path: &Path, dir: &Path) -> Result<bool, Refusal> {
+    if path.starts_with(dir) {
+        return Ok(true);
+    }
+    let Some(dir) = identity(dir)? else {
+        return Ok(false);
+    };
+    for here in path.ancestors() {
+        if identity(here)? == Some(dir) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 장치 번호와 inode 번호. 마지막 자리가 링크면 링크 자신의 번호다. 자리가 없으면 None.
+fn identity(path: &Path) -> Result<Option<(u64, u64)>, Refusal> {
+    match path.symlink_metadata() {
+        Ok(meta) => Ok(Some((meta.dev(), meta.ino()))),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
+        // macOS의 `/dev/fd/N`은 열려 있어도 가끔 EBADF가 된다. 상위 폴더는 계속 비교한다
+        Err(e) if e.raw_os_error() == Some(rustix::io::Errno::BADF.raw_os_error()) => Ok(None),
+        Err(e) => Err(Refusal::new(
+            "path_overlap",
+            format!("겹침을 확인하지 못했습니다: {}: {e}", path.display()),
+        )),
+    }
+}
+
+/// 검사가 처음으로 참인 경로. 검사에 실패하면 거기서 멈춘다.
+pub(super) fn find<'a, P: AsRef<Path> + 'a + ?Sized>(
+    paths: impl IntoIterator<Item = &'a P>,
+    hit: impl Fn(&Path) -> Result<bool, Refusal>,
+) -> Result<Option<&'a Path>, Refusal> {
+    for path in paths {
+        if hit(path.as_ref())? {
+            return Ok(Some(path.as_ref()));
+        }
+    }
+    Ok(None)
 }
 
 /// 정규 경로 `base`에서 `path`를 한 칸씩 따라가 정규 경로를 돌려주고 거친 자리를 `passed`에 더한다.
@@ -1477,6 +1523,244 @@ mod tests {
             assert_eq!(refusal.code, "path_overlap", "{link}");
             assert!(refusal.detail.contains("ws/hop"), "{}", refusal.detail);
         }
+    }
+
+    /// 배치를 만들고, 그 루트를 가리키는 다른 표기와 함께 `check`에 넘긴다.
+    /// macOS는 데이터 볼륨 표기를 쓴다.
+    #[cfg(target_os = "macos")]
+    fn with_alias(test: &str, check: impl FnOnce(&Fixture, &str)) {
+        let f = Fixture::new(test);
+        let alias = format!("/System/Volumes/Data{}", f.root.display());
+        check_alias(&f, &alias);
+        check(&f, &alias);
+    }
+
+    /// Linux는 사용자·마운트 네임스페이스에서 루트를 `<루트>/mnt`에 바인드 마운트하고
+    /// 같은 테스트를 다시 돌린다. 네임스페이스를 만들 수 없으면 실패한다.
+    #[cfg(target_os = "linux")]
+    fn with_alias(test: &str, check: impl FnOnce(&Fixture, &str)) {
+        const ROOT: &str = "BOT_GUARD_ALIAS_ROOT";
+        if let Some(root) = std::env::var_os(ROOT) {
+            // 배치는 바깥 프로세스가 지운다
+            let f = std::mem::ManuallyDrop::new(Fixture { root: root.into() });
+            let alias = f.at("mnt");
+            check_alias(&f, &alias);
+            check(&f, &alias);
+            return;
+        }
+        let f = Fixture::new(test);
+        std::fs::create_dir(f.root.join("mnt")).unwrap();
+        let output = std::process::Command::new("unshare")
+            .args(["--user", "--map-root-user", "--mount", "sh", "-c"])
+            .arg(r#"mount --bind "$1" "$1/mnt" && exec "$2" "$3" --exact --nocapture"#)
+            .arg("sh")
+            .arg(&f.root)
+            .arg(std::env::current_exe().unwrap())
+            .arg(format!("sandbox::policy::tests::{test}"))
+            .env(ROOT, &f.root)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // 이름이 어긋나면 테스트 0개로 성공하므로 실행한 수도 본다
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "{stdout}{stderr}"
+        );
+    }
+
+    /// 두 표기가 `canonicalize`로 모이지 않으면서 같은 폴더인지 본다. 아니면 아래 검사가 뜻이 없다.
+    fn check_alias(f: &Fixture, alias: &str) {
+        let other = Path::new(alias).join("ws");
+        assert_ne!(std::fs::canonicalize(&other).unwrap(), f.root.join("ws"));
+        assert_eq!(
+            identity(&other).unwrap(),
+            identity(&f.root.join("ws")).unwrap()
+        );
+    }
+
+    fn assert_refusal(result: Result<Resolved, Refusal>, code: &str, part: &str) {
+        let refusal = result.unwrap_err();
+        assert_eq!(refusal.code, code, "{refusal}");
+        assert!(refusal.detail.contains(part), "{part}: {refusal}");
+    }
+
+    #[test]
+    fn protected_path_in_other_spelling_overlaps_write() {
+        with_alias(
+            "protected_path_in_other_spelling_overlaps_write",
+            |f, alias| {
+                let other = |name: &str| format!("{alias}/{name}");
+                for dir in ["ws/bin", "ws/pkg"] {
+                    std::fs::create_dir(f.root.join(dir)).unwrap();
+                }
+                for file in ["ws/node", "ws/policy.toml", "ws/launcher"] {
+                    std::fs::write(f.root.join(file), "").unwrap();
+                }
+                let resolve = |edit: &dyn Fn(&mut Policy), write: &str| {
+                    let mut policy = f.policy(&["ro"], &[write], &["/usr/bin"]);
+                    edit(&mut policy);
+                    f.resolve_with(policy, write, Some("home"), Some("v"))
+                };
+                // 보호 경로를 다른 표기로 적어 쓰기 경로 안에 둔다
+                assert_refusal(
+                    resolve(&|p| p.node = other("ws/node"), "ws"),
+                    "path_overlap",
+                    &other("ws/node"),
+                );
+                assert_refusal(
+                    resolve(&|p| p.package_dir = other("ws/pkg"), "ws"),
+                    "path_overlap",
+                    &other("ws/pkg"),
+                );
+                assert_refusal(
+                    resolve(&|p| p.path = vec![other("ws/bin")], "ws"),
+                    "path_overlap",
+                    &other("ws/bin"),
+                );
+                for (policy_file, launcher, part) in [
+                    (
+                        other("ws/policy.toml"),
+                        f.at("bin/launcher"),
+                        "ws/policy.toml",
+                    ),
+                    (
+                        f.at("conf/policy.toml"),
+                        other("ws/launcher"),
+                        "ws/launcher",
+                    ),
+                ] {
+                    let result = f.policy(&["ro"], &["ws"], &["/usr/bin"]).resolve(&Host {
+                        policy_file: Path::new(&policy_file),
+                        launcher: Path::new(&launcher),
+                        cwd: &f.root.join("ws"),
+                        home: Some(&f.root.join("home")),
+                        env: &|_| Some("v".into()),
+                    });
+                    assert_refusal(result, "path_overlap", &other(part));
+                }
+                // 쓰기 경로를 다른 표기로 적는다. 보호 경로가 안에 있거나 보호 경로 안에 있다
+                let write = other("ws");
+                assert_refusal(
+                    resolve(&|p| p.node = f.at("ws/node"), &write),
+                    "path_overlap",
+                    &f.at("ws/node"),
+                );
+                std::fs::create_dir(f.root.join("ro/bin/sub")).unwrap();
+                assert_refusal(
+                    resolve(&|p| p.path = vec![other("ro/bin")], "ro/bin/sub"),
+                    "path_overlap",
+                    &other("ro/bin"),
+                );
+                // 서로 다른 폴더는 다른 표기로 적어도 받는다
+                let resolved = resolve(
+                    &|p| {
+                        p.node = other("tools/node");
+                        p.package_dir = other("pkg");
+                        p.read = vec![other("ro"), other("home/work")];
+                        p.path = vec![other("ro/bin")];
+                    },
+                    "ws",
+                )
+                .unwrap();
+                assert_eq!(resolved.write, [f.root.join("ws")]);
+            },
+        );
+    }
+
+    #[test]
+    fn read_path_in_other_spelling_inside_write_is_refused() {
+        with_alias(
+            "read_path_in_other_spelling_inside_write_is_refused",
+            |f, alias| {
+                let other = |name: &str| format!("{alias}/{name}");
+                for (read, write) in [
+                    (other("ws"), "ws".to_owned()),
+                    (other("ws/sub"), "ws".to_owned()),
+                    ("ws/sub".to_owned(), other("ws")),
+                ] {
+                    assert_refusal(f.resolve(&[&read], &[&write]), "path_overlap", "읽기 경로");
+                }
+                // 쓰기 경로가 읽기 경로 안에 있는 것은 허용한다
+                f.resolve(&[&other("ro")], &["ws"]).unwrap();
+            },
+        );
+    }
+
+    #[test]
+    fn link_through_write_in_other_spelling_is_refused() {
+        with_alias(
+            "link_through_write_in_other_spelling_is_refused",
+            |f, alias| {
+                // `chained` -> 다른 표기의 `ws/hop` -> `tools`. 최종 위치는 쓰기 경로 밖이다
+                let hop = format!("{alias}/ws/hop");
+                symlink(f.root.join("tools"), f.root.join("ws/hop")).unwrap();
+                symlink(&hop, f.root.join("chained")).unwrap();
+                let resolve = |write: &str| {
+                    let mut policy = f.policy(&[], &[write], &["/usr/bin"]);
+                    policy.node = f.at("chained/node");
+                    f.resolve_with(policy, write, Some("home"), Some("v"))
+                };
+                assert_passes_write(resolve("ws"), "backend.node", Path::new(&hop));
+                resolve("other").unwrap();
+            },
+        );
+    }
+
+    #[test]
+    fn credential_path_in_other_spelling_is_refused() {
+        with_alias(
+            "credential_path_in_other_spelling_is_refused",
+            |f, alias| {
+                let other = |name: &str| format!("{alias}/{name}");
+                std::fs::create_dir(f.root.join("home/.ssh/sub")).unwrap();
+                // 자격 증명 경로 자신, 그 아래, 그 위. `.config/gh`는 아직 없다
+                for read in ["home/.ssh", "home/.ssh/sub", "home", "home/.config"] {
+                    assert_refusal(
+                        f.resolve(&[&other(read)], &["ws"]),
+                        "path_credential",
+                        &other(read),
+                    );
+                }
+                // 홈 디렉터리를 다른 표기로 받은 경우
+                let home = other("home");
+                let policy = f.policy(&["home/.ssh"], &["ws"], &["/usr/bin"]);
+                assert_refusal(
+                    f.resolve_with(policy, "ws", Some(&home), Some("v")),
+                    "path_credential",
+                    &f.at("home/.ssh"),
+                );
+                f.resolve(&[&other("home/work")], &["ws"]).unwrap();
+            },
+        );
+    }
+
+    /// macOS의 데이터 볼륨 표기 쓰기 경로는 시스템 읽기 경로 `/System`과 겹쳐 먼저 거부된다.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn write_path_in_other_spelling_over_credentials_is_refused() {
+        with_alias(
+            "write_path_in_other_spelling_over_credentials_is_refused",
+            |f, alias| {
+                let write = format!("{alias}/home");
+                assert_refusal(f.resolve(&[], &[&write]), "path_credential", &write);
+            },
+        );
+    }
+
+    #[test]
+    fn unknown_identity_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let f = Fixture::new("identity");
+        let config = f.root.join("home/.config");
+        let mode = |mode| {
+            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o000);
+        let result = f.resolve(&["ro"], &["ws"]);
+        mode(0o700);
+        assert_refusal(result, "path_overlap", "겹침을 확인하지 못했습니다");
     }
 
     #[test]
