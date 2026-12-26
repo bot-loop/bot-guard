@@ -427,6 +427,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn approved_at_out_of_range_is_refused() {
+        let mock = Mock::new("mute-approved-at");
+        let last = Timestamp::MAX.as_second() - DURATION;
+        let mut approval = mute();
+        for approved_at in [last + 1, i64::MAX, i64::MIN] {
+            approval.approved_at = approved_at;
+            assert_refused(&mock, APPROVED_AT, &approval, "approved_at_range");
+            let got = handler(&mock, APPROVED_AT).readback(&approval);
+            assert_eq!(got, undetermined("approved_at_range"), "{approved_at}");
+        }
+        assert!(mock.log().is_empty());
+        // 끝 시각이 표현할 수 있는 마지막 시각이면 요청까지 간다
+        approval.approved_at = last;
+        let handler = handler(&mock, APPROVED_AT);
+        assert_eq!(handler.check(&approval, &Attachments::none()), Ok(()));
+        assert_eq!(handler.readback(&approval), undetermined("http_404"));
+        assert_eq!(mock.log(), [GET]);
+    }
+
     /// 시계가 `Timestamp`의 하한 아래면 만료 검사는 통과하므로 `startsAt`을 만들 때 거부한다.
     #[test]
     fn clock_below_timestamp_range_is_refused() {

@@ -766,6 +766,23 @@ mod tests {
     }
 
     #[test]
+    fn approved_at_out_of_range_is_undetermined() {
+        let (mock, handler) = setup("approved-at");
+        let (mut approval, _) = promotion();
+        let last = Timestamp::MAX.as_second() + CLOCK_MARGIN_SECS;
+        for approved_at in [last + 1, i64::MAX, i64::MIN] {
+            approval.approved_at = approved_at;
+            let want = undetermined("approved_at_range");
+            assert_eq!(handler.readback(&approval), want, "{approved_at}");
+        }
+        assert!(mock.log().is_empty());
+        // 표현할 수 있는 마지막 시각은 요청까지 간다
+        approval.approved_at = last;
+        assert_eq!(handler.readback(&approval), undetermined("http_404"));
+        assert_eq!(mock.log().len(), 1);
+    }
+
+    #[test]
     fn unreadable_response_is_undetermined() {
         let (approval, _) = promotion();
         for (i, request) in [COMMITS, DETAIL, AFTER].into_iter().enumerate() {

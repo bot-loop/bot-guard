@@ -768,6 +768,7 @@ cargo deny --locked check
 ```
 
 - 테스트는 임시 파일을 빌드 디렉터리 아래에 만든다. 둘째 `cargo test`는 `/tmp` 아래에서 빌드해, 실행 디렉터리와 자격 증명 경로가 함께 `/tmp`에 있을 때도 거부 코드가 같은지 본다. CI에서 이 단계를 빼면 `tests/ci_pins.rs`가 실패한다
+- `ci.yml`의 `check` job에는 `continue-on-error`(job과 모든 단계)와 job의 `if`를 두지 않는다. 넣으면 `tests/ci_pins.rs`가 실패한다. 단계의 `if`와 다른 워크플로는 이 검사가 보지 않는다
 - 사전 확인의 시간 상한 30초는 실제로 기다려 확인하므로 `tests/sandbox_run.rs`는 30초 넘게 걸린다
 
 ### 의존성 검사
