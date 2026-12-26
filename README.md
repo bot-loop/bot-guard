@@ -119,6 +119,7 @@ bot-guard run --policy <파일> -- <명령> [인자...]
 - 명령을 띄우기 전에 읽기, 쓰기, 루프백 접속이 막히는지 확인한다. 허용 목록이 비어도 같다. Linux에서는 srt가 거는 seccomp 필터 2개가 늘었는지도 본다
 - 루트로 부르면 `root_user`로 거부한다
 - `write`가 srt의 의존 패키지와 겹치면 `path_overlap`으로 거부한다. `package_dir`에서 위로 올라가며 만나는 모든 `node_modules`와 그 안의 링크가 가리키는 곳이 대상이다. `package_dir`과 의존 패키지를 찾아가며 거치는 링크나 디렉터리가 `write` 안에 있어도 같은 코드로 거부한다. 끊어진 링크가 있으면 `backend_missing`으로 거부한다
+- 겹침은 글자와 함께 장치 번호, inode 번호로도 비교한다. 같은 폴더를 macOS의 `/System/Volumes/Data` 표기나 바인드 마운트로 적어도 거부한다. 번호를 읽지 못해도 `path_overlap`으로 거부한다. 하위 폴더나 파일만 바인드 마운트한 곳은 원래의 상위 폴더를 알 수 없어 놓칠 수 있으므로 만들지 않는다([bg-11](docs/design/tasks/bg-11.md)의 「확인 못 하는 것」)
 - `node`, `env.path`, `read`, `write`, 정책 파일도 `write` 안의 링크나 디렉터리를 거치면 `path_overlap`으로 거부한다. `write`의 한 항목이 다른 항목 안에 있는 정책(`["/w", "/w/sub"]`)도 거부하므로 바깥 항목만 적는다. `--policy`를 상대 경로로 주려면 `write` 항목 자신이나 `write` 밖에서 부른다. `write` 항목의 하위 디렉터리에서 부르면 거부한다
 - macOS에서 런처 환경에 이름에 `TOKEN`, `KEY`, `SECRET`이 든 변수가 있고 `env.pass`에 없으면 `launcher_env`로 거부한다. 샌드박스 안 명령이 런처의 환경 변수를 읽기 때문이다. `env -u <이름>`으로 지우고 부른다. `KEYTIMEOUT`처럼 비밀이 아닌 이름도 거부되고 `DB_PASSWORD`처럼 세 단어가 없는 이름은 통과한다
 - `network.domains`에 `github.com`, `githubusercontent.com`과 그 하위 도메인을 적으면 `policy_domain`으로 거부한다. GitHub 조회는 도구 프록시를 거친다. 프록시가 부르는 경로는 「도구 프록시」의 허용 표에 있는 것뿐이다
@@ -799,7 +800,9 @@ cargo deny --locked check
 - 샌드박스 후보 srt 0.0.84의 탈출 시나리오를 macOS와 ubuntu-latest 러너에서 돌렸다(`docs/sandbox-decision.md`)
 - `scripts/sandbox-launcher.sh`를 macOS arm64와 Ubuntu 24.04 arm64 가상 머신에서 돌렸다. x86_64 Linux는 CI에서 확인한다. 실제 운영 호스트와 다른 배포판은 확인하지 못했다
 - Ubuntu의 AppArmor 사용자 네임스페이스 제한이 켜져 있으면 `backend_probe`로 거부한다. 운영 호스트의 전제는 「샌드박스 런처」에 적었고 호스트 설정은 #2에서 정한다
-- 호이스팅된 의존 패키지를 `write`에 넣은 정책의 거부는 npm으로 설치한 실제 srt로 확인했다. pnpm과 `npm link` 배치는 임시 디렉터리에 만든 링크로만 확인했다. `write` 안의 링크를 거치는 `package_dir`과 의존 패키지의 거부는 macOS에서 실제 srt로 확인했다(#73). `node`, `env.path`, `read`, `write`, 정책 파일 경로의 같은 거부는 임시 디렉터리에 만든 링크로 확인했고, `node`는 macOS에서 실제 srt로도 확인했다(#87). pnpm 저장소의 하드 링크는 막지 못한다(#49). 패키지 안쪽 파일이 `write` 안의 링크를 거치는 배치와, 같은 폴더를 macOS의 `/System/Volumes/Data` 표기나 바인드 마운트처럼 다른 경로로 적은 배치도 막지 못한다
+- 호이스팅된 의존 패키지를 `write`에 넣은 정책의 거부는 npm으로 설치한 실제 srt로 확인했다. pnpm과 `npm link` 배치는 임시 디렉터리에 만든 링크로만 확인했다. `write` 안의 링크를 거치는 `package_dir`과 의존 패키지의 거부는 macOS에서 실제 srt로 확인했다(#73). `node`, `env.path`, `read`, `write`, 정책 파일 경로의 같은 거부는 임시 디렉터리에 만든 링크로 확인했고, `node`는 macOS에서 실제 srt로도 확인했다(#87). pnpm 저장소의 하드 링크는 막지 못한다(#49). 패키지 안쪽 파일이 `write` 안의 링크를 거치는 배치는 막지 못한다
+- 같은 폴더를 두 표기로 적은 정책의 거부는 macOS의 데이터 볼륨 표기와 Linux의 바인드 마운트로 확인했다(#92, 실제 srt 없이 호스트 검사만). 하위 폴더만 마운트한 배치의 한계, 네트워크 파일 시스템, overlayfs는 확인하지 않았다
+- Linux에서 `cargo test`는 `unshare`로 사용자·마운트 네임스페이스를 만든다. 만들 수 없는 곳(AppArmor 제한이 켜진 Ubuntu, 권한 없는 컨테이너)에서는 실패한다
 - `io_uring`, `setns`, 마운트 호출과 커널 취약점을 쓰는 탈출은 시험하지 않았다. 컨테이너 안에서의 실행도 확인하지 못했다
 - macOS에서는 샌드박스 안 명령이 같은 사용자 프로세스의 환경 변수 값을 읽는다. 런처 자신의 환경은 `launcher_env`로 거부하고 다른 프로세스는 막지 못한다. 이 사실은 `scripts/sandbox-launcher.sh`의 「한계」 시나리오로 고정했다(#13)
 - UDP 접속과 DNS 질의는 macOS에서 막히는 것을 확인했다. Linux의 UDP·DNS, 두 OS의 ICMP, 허용 도메인 안의 유출(도메인 프런팅)은 막는지 확인하지 않았다
