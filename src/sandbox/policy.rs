@@ -293,16 +293,32 @@ impl Policy {
         }
 
         let system = system_paths();
-        let policy_file = std::fs::canonicalize(host.policy_file)
+        let cwd = std::fs::canonicalize(host.cwd)
+            .map_err(|e| Refusal::new("cwd_outside", e.to_string()))?;
+        let policy_file = std::fs::canonicalize(cwd.join(host.policy_file))
             .map_err(|e| Refusal::new("policy_unreadable", e.to_string()))?;
         let launcher = std::fs::canonicalize(host.launcher)
             .map_err(|e| Refusal::new("launch_io", format!("실행 파일 경로: {e}")))?;
-        let mut passed = BTreeSet::new();
-        follow(Path::new("/"), OsStr::new(&self.package_dir), &mut passed)
-            .map_err(|e| Refusal::new("path_missing", format!("{}: {e}", self.package_dir)))?;
+        let mut package_passed = passed_by(&self.package_dir)?;
         let dependencies = match self.kind {
-            BackendKind::Srt => srt::dependency_paths(&package_dir, &mut passed)?,
+            BackendKind::Srt => srt::dependency_paths(&package_dir, &mut package_passed)?,
         };
+        let mut passages = vec![
+            ("패키지".to_owned(), package_passed),
+            ("정책 파일".to_owned(), policy_passed(host, &cwd, &write)?),
+            ("backend.node".to_owned(), passed_by(&self.node)?),
+        ];
+        for (field, paths) in [("env.path", &self.path), ("filesystem.read", &self.read)] {
+            for (i, p) in paths.iter().enumerate() {
+                passages.push((nth(field, i), passed_by(p)?));
+            }
+        }
+        for (i, (p, w)) in self.write.iter().zip(&write).enumerate() {
+            let mut passed = passed_by(p)?;
+            // 쓰기 경로는 자기 자신과 겹친다. 다른 쓰기 경로 안에 있으면 그 경로가 상위로 남아 걸린다
+            passed.remove(w);
+            passages.push((nth("filesystem.write", i), passed));
+        }
         let protected: Vec<&Path> = [&policy_file, &launcher, &package_dir, &node]
             .into_iter()
             .chain(&dependencies)
@@ -310,26 +326,6 @@ impl Policy {
             .chain(&system)
             .map(PathBuf::as_path)
             .collect();
-        for w in &write {
-            if let Some(p) = protected.iter().find(|p| overlaps(w, p)) {
-                return Err(Refusal::new(
-                    "path_overlap",
-                    format!("쓰기 경로 {}가 {}와 겹칩니다", w.display(), p.display()),
-                ));
-            }
-            // 거치는 자리의 상위는 `/`까지 모두 들어 있으므로 쓰기 경로 안에 있는지만 본다
-            // 쓰기 경로 자신보다 그 안의 링크가 뒤에 오므로 뒤에서부터 찾아 메시지에 링크를 적는다
-            if let Some(p) = passed.iter().rev().find(|p| p.starts_with(w)) {
-                return Err(Refusal::new(
-                    "path_overlap",
-                    format!(
-                        "패키지 경로가 쓰기 경로 {} 안의 {}를 거칩니다",
-                        w.display(),
-                        p.display()
-                    ),
-                ));
-            }
-        }
         for r in &read {
             if let Some(w) = write.iter().find(|w| r.starts_with(w)) {
                 return Err(Refusal::new(
@@ -340,6 +336,28 @@ impl Policy {
                         w.display()
                     ),
                 ));
+            }
+        }
+        for w in &write {
+            if let Some(p) = protected.iter().find(|p| overlaps(w, p)) {
+                return Err(Refusal::new(
+                    "path_overlap",
+                    format!("쓰기 경로 {}가 {}와 겹칩니다", w.display(), p.display()),
+                ));
+            }
+            // 거치는 자리의 상위는 `/`까지 모두 들어 있으므로 쓰기 경로 안에 있는지만 본다
+            // 쓰기 경로 자신보다 그 안의 링크가 뒤에 오므로 뒤에서부터 찾아 메시지에 링크를 적는다
+            for (label, passed) in &passages {
+                if let Some(p) = passed.iter().rev().find(|p| p.starts_with(w)) {
+                    return Err(Refusal::new(
+                        "path_overlap",
+                        format!(
+                            "{label} 경로가 쓰기 경로 {} 안의 {}를 거칩니다",
+                            w.display(),
+                            p.display()
+                        ),
+                    ));
+                }
             }
         }
 
@@ -371,8 +389,6 @@ impl Policy {
             ));
         }
 
-        let cwd = std::fs::canonicalize(host.cwd)
-            .map_err(|e| Refusal::new("cwd_outside", e.to_string()))?;
         if !read.iter().chain(&write).any(|p| cwd.starts_with(p)) {
             return Err(Refusal::new(
                 "cwd_outside",
@@ -493,6 +509,27 @@ pub(super) fn follow(
         }
         rest = next;
     }
+}
+
+/// 정책에 적은 절대 경로를 찾아가며 거치는 자리.
+fn passed_by(path: &str) -> Result<BTreeSet<PathBuf>, Refusal> {
+    let mut passed = BTreeSet::new();
+    follow(Path::new("/"), OsStr::new(path), &mut passed)
+        .map_err(|e| Refusal::new("path_missing", format!("{path}: {e}")))?;
+    Ok(passed)
+}
+
+/// 정책 파일을 찾아가며 거치는 자리. 상대 경로는 정규 경로 `cwd`에서 시작한다.
+fn policy_passed(host: &Host, cwd: &Path, write: &[PathBuf]) -> Result<BTreeSet<PathBuf>, Refusal> {
+    let mut passed = BTreeSet::new();
+    follow(cwd, host.policy_file.as_os_str(), &mut passed)
+        .map_err(|e| Refusal::new("policy_unreadable", e.to_string()))?;
+    // 명령은 쓰기 경로 안의 폴더를 링크로 바꿔 다음 실행의 현재 디렉터리를 옮길 수 있다
+    // 쓰기 경로 자신은 상위 폴더가 쓰기 영역 밖이라 바꾸지 못한다
+    if host.policy_file.is_relative() && !write.iter().any(|w| w == cwd) {
+        passed.insert(cwd.to_path_buf());
+    }
+    Ok(passed)
 }
 
 fn canonical(path: &str) -> Result<PathBuf, Refusal> {
@@ -1255,6 +1292,158 @@ mod tests {
             assert_eq!(resolved.package_dir, f.root.join(package));
         }
         resolve("outside", "ws").unwrap();
+    }
+
+    /// 항목마다 쓰기 영역 안의 링크를 거치는 배치. `ws`는 쓰기 영역이고 최종 위치는 모두 그 밖이다.
+    /// `(적은 경로, 상세 문구에 나올 거친 자리)`
+    fn links_through_write(f: &Fixture, target: &str) -> Vec<(String, &'static str)> {
+        let (parent, name) = target.rsplit_once('/').unwrap();
+        for (to, link) in [
+            // 마지막 자리, 폴더 링크, 쓰기 영역 밖에서 시작해 이어진 링크
+            (f.at(target), "ws/direct"),
+            (f.at(parent), "ws/parent"),
+            (f.at("ws/direct"), "chained"),
+            // `ws/sub`를 링크로 바꾸면 `..`가 다른 곳이 된다
+            (format!("ws/sub/../../{target}"), "dotdot"),
+        ] {
+            symlink(to, f.root.join(link)).unwrap();
+        }
+        vec![
+            (f.at("ws/direct"), "ws/direct"),
+            (f.at(&format!("ws/parent/{name}")), "ws/parent"),
+            (f.at("chained"), "ws/direct"),
+            (f.at("dotdot"), "ws/sub"),
+        ]
+    }
+
+    /// 거치는 자리 때문에 거부됐는지 본다. 최종 위치의 겹침도 같은 코드라 상세 문구로 가른다.
+    fn assert_passes_write(result: Result<Resolved, Refusal>, label: &str, place: &Path) {
+        let refusal = result.unwrap_err();
+        assert_eq!(refusal.code, "path_overlap", "{refusal}");
+        let want = format!("{label} 경로가 쓰기 경로 ");
+        assert!(refusal.detail.starts_with(&want), "{refusal}");
+        let want = format!(" 안의 {}를 거칩니다", place.display());
+        assert!(refusal.detail.ends_with(&want), "{refusal}");
+    }
+
+    #[test]
+    fn node_through_write_is_refused() {
+        let f = Fixture::new("node-link");
+        for (node, place) in links_through_write(&f, "tools/node") {
+            let resolve = |write: &str| {
+                let mut policy = f.policy(&[], &[write], &["/usr/bin"]);
+                policy.node.clone_from(&node);
+                f.resolve_with(policy, write, Some("home"), Some("v"))
+            };
+            assert_passes_write(resolve("ws"), "backend.node", &f.root.join(place));
+            // 같은 링크라도 쓰기 영역 밖이면 받는다
+            assert_eq!(resolve("other").unwrap().node, f.root.join("tools/node"));
+        }
+    }
+
+    #[test]
+    fn env_path_through_write_is_refused() {
+        let f = Fixture::new("path-link");
+        for (dir, place) in links_through_write(&f, "ro/bin") {
+            let resolve = |write: &str| {
+                let policy = f.policy(&["ro"], &[write], &["/usr/bin", &dir]);
+                f.resolve_with(policy, write, Some("home"), Some("v"))
+            };
+            assert_passes_write(resolve("ws"), "env.path 2번째", &f.root.join(place));
+            assert_eq!(resolve("other").unwrap().path[1], f.root.join("ro/bin"));
+        }
+    }
+
+    #[test]
+    fn read_through_write_is_refused() {
+        let f = Fixture::new("read-link");
+        for (dir, place) in links_through_write(&f, "ro/bin") {
+            let resolve = |write: &str| f.resolve(&["tools", &dir], &[write]);
+            assert_passes_write(resolve("ws"), "filesystem.read 2번째", &f.root.join(place));
+            assert_eq!(resolve("other").unwrap().read[1], f.root.join("ro/bin"));
+        }
+    }
+
+    #[test]
+    fn write_through_write_is_refused() {
+        let f = Fixture::new("write-link");
+        for (dir, place) in links_through_write(&f, "ro/bin") {
+            let place = f.root.join(place);
+            // 적은 순서와 관계없이 거부한다
+            assert_passes_write(
+                f.resolve(&[], &["ws", &dir]),
+                "filesystem.write 2번째",
+                &place,
+            );
+            assert_passes_write(
+                f.resolve(&[], &[&dir, "ws"]),
+                "filesystem.write 1번째",
+                &place,
+            );
+            let resolved = f.resolve(&[], &["other", &dir]).unwrap();
+            assert_eq!(resolved.write[1], f.root.join("ro/bin"));
+        }
+        // 쓰기 영역 자신으로 돌아오는 링크가 그 영역 안에 있다
+        symlink(f.root.join("ws"), f.root.join("ws/self")).unwrap();
+        assert_passes_write(
+            f.resolve(&[], &["ws/self"]),
+            "filesystem.write 1번째",
+            &f.root.join("ws/self"),
+        );
+        // 명령이 `ws/sub`를 링크로 바꿀 수 있다
+        assert_passes_write(
+            f.resolve(&[], &["ws", "ws/sub"]),
+            "filesystem.write 2번째",
+            &f.root.join("ws"),
+        );
+    }
+
+    #[test]
+    fn write_does_not_overlap_itself() {
+        let f = Fixture::new("write-self");
+        symlink(f.root.join("ws"), f.root.join("ws-link")).unwrap();
+        for write in [
+            &["ws"][..],
+            &["ws", "other"],
+            &["ws-link"],
+            &["ws", "ws-link"],
+        ] {
+            let resolved = f.resolve(&["ro"], write).unwrap();
+            assert_eq!(resolved.write[0], f.root.join("ws"), "{write:?}");
+        }
+    }
+
+    #[test]
+    fn policy_file_through_write_is_refused() {
+        let f = Fixture::new("policy-link");
+        std::fs::write(f.root.join("ws/plain"), "").unwrap();
+        let resolve = |file: &str, write: &str, cwd: &str| {
+            let policy = f.policy(&["tools"], &[write], &["/usr/bin"]);
+            policy.resolve(&Host {
+                policy_file: Path::new(file),
+                launcher: &f.root.join("bin/launcher"),
+                cwd: &f.root.join(cwd),
+                home: Some(&f.root.join("home")),
+                env: &|_| Some("v".into()),
+            })
+        };
+        for (file, place) in links_through_write(&f, "conf/policy.toml") {
+            let place = f.root.join(place);
+            assert_passes_write(resolve(&file, "ws", "ws"), "정책 파일", &place);
+            resolve(&file, "other", "other").unwrap();
+        }
+        // 상대 경로는 현재 디렉터리에서 찾는다
+        resolve("../conf/policy.toml", "ws", "ws").unwrap();
+        resolve("../conf/policy.toml", "ws", "tools").unwrap();
+        for (file, cwd, place) in [
+            ("direct", "ws", "ws/direct"),
+            ("../ws/parent/policy.toml", "tools", "ws/parent"),
+            // 명령이 `ws/sub`를 링크로 바꾸면 다음 실행의 `..`가 다른 곳이 된다
+            ("../../conf/policy.toml", "ws/sub", "ws/sub"),
+        ] {
+            assert_passes_write(resolve(file, "ws", cwd), "정책 파일", &f.root.join(place));
+        }
+        assert_eq!(refused(resolve("nowhere", "ws", "ws")), "policy_unreadable");
     }
 
     /// macOS의 기본 파일 시스템은 대소문자를 가리지 않는다.

@@ -222,6 +222,38 @@ fn unknown_field_never_starts_backend() {
 }
 
 #[test]
+fn node_link_in_write_never_starts_backend() {
+    let s = Sandbox::new("node-link");
+    let policy = |link: &str| {
+        let link = s.path(link);
+        std::os::unix::fs::symlink(FAKE_NODE, &link).unwrap();
+        s.policy().replace(FAKE_NODE, link.to_str().unwrap())
+    };
+    s.write_policy(&policy("node"));
+    assert_eq!(s.run(&["true"]).status.code(), Some(0));
+    let calls = s.calls();
+    std::fs::remove_file(s.path("pkg/env")).unwrap();
+    s.write_policy(&policy("ws/node"));
+    s.assert_refused(&s.run(&["true"]), "path_overlap", calls);
+}
+
+#[test]
+fn relative_policy_is_found_from_cwd() {
+    let s = Sandbox::new("relative");
+    let run = |policy: &str| {
+        s.launcher(BIN)
+            .args(["run", "--policy", policy, "--", "true"])
+            .output()
+            .unwrap()
+    };
+    assert_eq!(run("../policy.toml").status.code(), Some(0));
+    let calls = s.calls();
+    std::fs::remove_file(s.path("pkg/env")).unwrap();
+    std::os::unix::fs::symlink("../policy.toml", s.path("ws/link.toml")).unwrap();
+    s.assert_refused(&run("link.toml"), "path_overlap", calls);
+}
+
+#[test]
 fn srt_below_minimum_is_refused() {
     let s = Sandbox::new("old-srt");
     for version in ["0.0.83", "0.0.9"] {
