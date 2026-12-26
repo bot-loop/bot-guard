@@ -82,6 +82,64 @@ fn ci_tests_under_tmp_build_dir() {
     assert!(next.starts_with("      - "), "{next}");
 }
 
+/// `check` job에서 실패를 가리는 줄. job과 모든 단계의 `continue-on-error`, job의 `if`를 찾는다.
+/// 값은 보지 않는다. 식이 들어가면 참인지 여기서 알 수 없다.
+fn masking_lines(ci: &str) -> Vec<&str> {
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let mut lines = ci
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .skip_while(|line| *line != "jobs:")
+        .skip_while(|line| *line != "  check:");
+    assert!(lines.next().is_some(), "check job이 없음");
+    let job: Vec<&str> = lines.take_while(|line| indent(line) > 2).collect();
+    let key_indent = job.first().map_or(0, |line| indent(line));
+    assert!(key_indent > 2, "check job이 비었음");
+    job.into_iter()
+        .filter(|line| {
+            let key = line.split(':').next().unwrap_or_default().trim();
+            let job_if = indent(line) == key_indent && key.trim_matches(['"', '\'']) == "if";
+            job_if || line.contains("continue-on-error")
+        })
+        .collect()
+}
+
+/// `ci.yml`의 `check` job만 본다. 다른 워크플로와 job은 조건을 걸 수 있고,
+/// `check` 안에서도 한 OS에서만 도는 단계가 있어 단계의 `if`는 막지 않는다.
+#[test]
+fn ci_check_job_does_not_mask_failure() {
+    let ci = read(".github/workflows/ci.yml");
+    assert_eq!(masking_lines(&ci), Vec::<&str>::new());
+}
+
+#[test]
+fn masking_lines_table() {
+    let ci = |job: &str, step: &str| {
+        format!(
+            "on:\n  push:\njobs:\n  before:\n    if: false\n    continue-on-error: true\n\
+             \x20 check:\n    runs-on: x\n{job}\n    # continue-on-error: true\n    steps:\n      - uses: a@b\n\
+             {step}\n      - if: runner.os == 'Linux'\n        run: c\n      - run: e\n        if: runner.os == 'Linux'\n\
+             \x20 after:\n    if: false\n    continue-on-error: true\n"
+        )
+    };
+    assert_eq!(masking_lines(&ci("", "")), Vec::<&str>::new());
+    for line in [
+        "    continue-on-error: true",
+        "    \"continue-on-error\": ${{ matrix.os == 'macos-latest' }}",
+        "    if: false",
+        "    'if' : false",
+    ] {
+        assert_eq!(masking_lines(&ci(line, "")), [line]);
+    }
+    for line in [
+        "        continue-on-error: true",
+        "      - continue-on-error: true",
+        "      - { run: d, continue-on-error: true }",
+    ] {
+        assert_eq!(masking_lines(&ci("", line)), [line]);
+    }
+}
+
 #[test]
 fn verification_order_includes_cargo_deny() {
     let agents = read("AGENTS.md");
