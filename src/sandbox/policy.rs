@@ -1763,6 +1763,24 @@ mod tests {
         assert_refusal(result, "path_overlap", "겹침을 확인하지 못했습니다");
     }
 
+    /// inode 번호는 파일 시스템마다 따로 매기므로 다른 장치의 다른 폴더가 같은 번호를 가질 수 있다.
+    /// 마운트를 만들지 않고 OS에 있는 폴더 둘을 쓴다. 전제가 어긋나면 실패한다.
+    #[test]
+    fn same_inode_on_other_device_does_not_overlap() {
+        #[cfg(target_os = "linux")]
+        let (a, b) = (Path::new("/proc"), Path::new("/sys"));
+        #[cfg(target_os = "macos")]
+        let (a, b) = (
+            Path::new("/System/Volumes/Preboot"),
+            Path::new("/System/Volumes/VM"),
+        );
+        let (a_dev, a_ino) = identity(a).unwrap().unwrap();
+        let (b_dev, b_ino) = identity(b).unwrap().unwrap();
+        assert_ne!(a_dev, b_dev);
+        assert_eq!(a_ino, b_ino);
+        assert!(!overlaps(a, b).unwrap());
+    }
+
     #[test]
     fn follow_stops_at_link_loop() {
         let f = Fixture::new("loop");

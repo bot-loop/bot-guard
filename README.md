@@ -802,6 +802,7 @@ cargo deny --locked check
 - Ubuntu의 AppArmor 사용자 네임스페이스 제한이 켜져 있으면 `backend_probe`로 거부한다. 운영 호스트의 전제는 「샌드박스 런처」에 적었고 호스트 설정은 #2에서 정한다
 - 호이스팅된 의존 패키지를 `write`에 넣은 정책의 거부는 npm으로 설치한 실제 srt로 확인했다. pnpm과 `npm link` 배치는 임시 디렉터리에 만든 링크로만 확인했다. `write` 안의 링크를 거치는 `package_dir`과 의존 패키지의 거부는 macOS에서 실제 srt로 확인했다(#73). `node`, `env.path`, `read`, `write`, 정책 파일 경로의 같은 거부는 임시 디렉터리에 만든 링크로 확인했고, `node`는 macOS에서 실제 srt로도 확인했다(#87). pnpm 저장소의 하드 링크는 막지 못한다(#49). 패키지 안쪽 파일이 `write` 안의 링크를 거치는 배치는 막지 못한다
 - 같은 폴더를 두 표기로 적은 정책의 거부는 macOS의 데이터 볼륨 표기와 Linux의 바인드 마운트로 확인했다(#92, 실제 srt 없이 호스트 검사만). 하위 폴더만 마운트한 배치의 한계, 네트워크 파일 시스템, overlayfs는 확인하지 않았다
+- 장치가 다르고 inode 번호가 같은 두 폴더를 겹치지 않는 것으로 보는지는 `cargo test`가 `/proc`과 `/sys`(Linux), `/System/Volumes/Preboot`와 `/System/Volumes/VM`(macOS)으로 확인한다. 두 폴더의 번호가 이 전제와 다른 환경에서는 그 테스트가 실패한다(#94)
 - Linux에서 `cargo test`는 `unshare`로 사용자·마운트 네임스페이스를 만든다. 만들 수 없는 곳(AppArmor 제한이 켜진 Ubuntu, 권한 없는 컨테이너)에서는 실패한다
 - `io_uring`, `setns`, 마운트 호출과 커널 취약점을 쓰는 탈출은 시험하지 않았다. 컨테이너 안에서의 실행도 확인하지 못했다
 - macOS에서는 샌드박스 안 명령이 같은 사용자 프로세스의 환경 변수 값을 읽는다. 런처 자신의 환경은 `launcher_env`로 거부하고 다른 프로세스는 막지 못한다. 이 사실은 `scripts/sandbox-launcher.sh`의 「한계」 시나리오로 고정했다(#13)

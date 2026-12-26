@@ -518,6 +518,18 @@ fn 만료() {
 }
 
 #[test]
+fn 만료_뒤() {
+    let env = sign(payload_json().as_bytes());
+    assert_eq!(
+        verify(&env, &cfg_with(1), EXPIRES_AT + 1),
+        Err(ApprovalError::Expired {
+            expires_at: EXPIRES_AT,
+            now: EXPIRES_AT + 1
+        })
+    );
+}
+
+#[test]
 fn 만료_직전() {
     let env = sign(payload_json().as_bytes());
     assert!(verify(&env, &cfg_with(1), EXPIRES_AT - 1).is_ok());
